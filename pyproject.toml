@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "engram-guard"
+version = "0.1.0"
+description = "Causal world-line memory, optical degradation gating, active parallax witnessing, and 4-way commit triangulation for Inspect Robots embodiments and policies."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "inspect-robots>=0.60.0",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "opencv-python-headless>=4.9",
+]
+
+[project.optional-dependencies]
+mujoco = ["mujoco>=3.2"]
+dev = ["pytest>=8.0", "mujoco>=3.2"]
+
+[project.scripts]
+engram-guard = "engram_guard.cli:main"
+
+[project.entry-points."inspect_robots.embodiments"]
+engram_guard = "engram_guard.inspect_plugin.embodiment:engram_guard_embodiment"
+engram_yam = "engram_guard.inspect_plugin.embodiment:engram_yam_embodiment"
+engram_mujoco_table = "engram_guard.bench.mujoco_env:engram_mujoco_table_embodiment"
+
+[project.entry-points."inspect_robots.policies"]
+engram_agent = "engram_guard.inspect_plugin.policy:engram_agent_policy"
+
+[project.entry-points."inspect_robots.guards"]
+engram = "engram_guard.inspect_plugin.guard:engram_commit_guard"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/engram_guard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
