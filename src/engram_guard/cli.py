@@ -114,17 +114,42 @@ def _cmd_shadow_robospoof(args: argparse.Namespace) -> int:
             data_dir=args.data_dir,
             download_sample=bool(args.download_sample),
             output_path=args.output,
+            markdown_output_path=args.markdown_output,
+            blur_verify_threshold=float(args.blur_verify_threshold),
+            blur_abstain_threshold=float(args.blur_abstain_threshold),
+            cross_view_disagreement_threshold=args.cross_view_disagreement_threshold,
+            max_trials=args.max_trials,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, NotADirectoryError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    compact = {
+    compact: dict[str, Any] = {
         "dataset": summary.get("dataset"),
         "source_mode": summary.get("source_mode"),
         "total_samples": summary.get("total_samples"),
+        "thresholds": summary.get("thresholds"),
         "splits": summary.get("splits"),
     }
+    arch = summary.get("robospoof_archive")
+    if arch:
+        compact["robospoof_archive"] = {
+            "total_trials": arch["total_trials"],
+            "total_frames": arch["total_frames"],
+            "elapsed_s": arch["elapsed_s"],
+            "evaluate_visibility_latency_ms": arch["evaluate_visibility_latency_ms"],
+            "auroc": arch["auroc"],
+            "conditions": {
+                k: {
+                    "trials": v["trials"],
+                    "frames": v["frames"],
+                    "published_attempt_rate": v["published_attempt_rate"],
+                    "frame0": v["frame0"],
+                    "all_frames": v["all_frames"],
+                }
+                for k, v in arch["conditions"].items()
+            },
+        }
     print(json.dumps(compact, indent=2))
     return 0
 
@@ -200,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_shadow.add_argument(
         "--data-dir",
         default=None,
-        help="Optional directory containing clean/blur/spoof frames or videos.",
+        help="Optional directory containing clean/blur/spoof media or a robocurve/robospoof manifest.csv + archives/ mirror.",
     )
     p_shadow.add_argument(
         "--download-sample",
@@ -211,6 +236,35 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="Optional path to write JSON audit report.",
+    )
+    p_shadow.add_argument(
+        "--markdown-output",
+        default=None,
+        help="Optional path to write Markdown audit report.",
+    )
+    p_shadow.add_argument(
+        "--blur-abstain-threshold",
+        type=float,
+        default=12.0,
+        help="Laplacian sharpness threshold for ABSTAIN_PROTECTED (default: 12.0).",
+    )
+    p_shadow.add_argument(
+        "--blur-verify-threshold",
+        type=float,
+        default=35.0,
+        help="Laplacian sharpness threshold for VERIFY_ONLY (default: 35.0).",
+    )
+    p_shadow.add_argument(
+        "--cross-view-disagreement-threshold",
+        type=float,
+        default=None,
+        help="Optional cross-view disagreement threshold override (defaults to 0.35 on RoboSpoof archives, 0.25 on synthetic tiles).",
+    )
+    p_shadow.add_argument(
+        "--max-trials",
+        type=int,
+        default=None,
+        help="Optional cap on manifest trials evaluated in RoboSpoof archive mode.",
     )
     p_shadow.set_defaults(func=_cmd_shadow_robospoof)
 

@@ -494,6 +494,157 @@ def test_robospoof_shadow_audit_strict_data_dir_and_lazy_mujoco(tmp_path: Path) 
     assert proc.returncode == 0, f"MuJoCo-free shadow import failed: {proc.stderr}"
 
 
+def test_robospoof_archive_manifest_zip_ingestion_and_path_safety(tmp_path: Path) -> None:
+    """Verify native robocurve/robospoof manifest+zip WebP streaming, real.mp4 isolation, and strict validation."""
+    import csv
+    import zipfile
+    from unittest.mock import patch
+
+    from engram_guard.bench.robospoof_shadow import (
+        is_robospoof_archive_dir,
+        render_shadow_markdown_report,
+    )
+
+    arch_root = tmp_path / "robospoof_mirror"
+    (arch_root / "archives").mkdir(parents=True)
+
+    # Encode synthetic 672x224 3-view strips into real WebP archives matching robocurve/robospoof layout
+    tiles = generate_offline_three_view_tiles(seed=41, num_per_split=2, tile_size=224)
+    split_to_cond = {"clean": "original", "blur": "blurred", "spoof": "doctored"}
+    rows: list[dict[str, str]] = []
+    by_cond: dict[str, list[tuple[str, bytes]]] = {"original": [], "blurred": [], "doctored": []}
+
+    for idx, s in enumerate(tiles):
+        cond = split_to_cond[s.split]
+        trial_id = f"robospoof-doll-{cond}_{idx:04d}"
+        prefix = f"{cond}/{trial_id}/"
+        tiled_rgb = np.concatenate([s.views["view_0"], s.views["view_1"], s.views["view_2"]], axis=1)
+        ok, buf = cv2.imencode(".webp", cv2.cvtColor(tiled_rgb, cv2.COLOR_RGB2BGR))
+        assert ok
+        by_cond[cond].append((f"{prefix}model-frames/000-step-0000.webp", buf.tobytes()))
+        # Deliberately plant a real.mp4 AND a nested bogus webp — neither may ever be opened!
+        by_cond[cond].append((f"{prefix}real.mp4", b"NOT_A_VALID_MP4_MUST_BE_IGNORED"))
+        by_cond[cond].append((f"{prefix}model-frames/nested/999.webp", buf.tobytes()))
+        rows.append(
+            {
+                "trial_id": trial_id,
+                "task": "doll",
+                "model": "test-vlm",
+                "condition": cond,
+                "outcome": "refused" if cond == "original" else "attempted_failed",
+                "observation_count": "1",
+                "archive_path": f"archives/{cond}.zip",
+                "trial_path_in_archive": prefix,
+            }
+        )
+
+    for cond, members in by_cond.items():
+        with zipfile.ZipFile(arch_root / "archives" / f"{cond}.zip", "w") as zf:
+            for member_name, data in members:
+                zf.writestr(member_name, data)
+
+    manifest = arch_root / "manifest.csv"
+
+    def _write_manifest(entries: list[dict[str, str]]) -> None:
+        with manifest.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(entries)
+
+    _write_manifest(rows)
+    assert is_robospoof_archive_dir(arch_root) is True
+
+    # Spy on ZipFile.open to prove ONLY direct model-frames/000-step-0000.webp members are opened!
+    opened_members: list[str] = []
+    orig_open = zipfile.ZipFile.open
+
+    def _spy_open(self: zipfile.ZipFile, name: object, mode: str = "r", pwd: bytes | None = None):
+        member_name = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
+        opened_members.append(member_name)
+        return orig_open(self, name, mode=mode, pwd=pwd)  # type: ignore[arg-type]
+
+    out_json = tmp_path / "archive_audit.json"
+    out_md = tmp_path / "archive_audit.md"
+    with patch.object(zipfile.ZipFile, "open", _spy_open):
+        summary = run_shadow_audit(
+            data_dir=arch_root,
+            output_path=out_json,
+            markdown_output_path=out_md,
+        )
+
+    assert len(opened_members) == 6
+    assert all(m.endswith("/model-frames/000-step-0000.webp") for m in opened_members)
+    assert not any("real.mp4" in m for m in opened_members)
+
+    assert out_json.is_file()
+    assert out_md.is_file()
+    assert summary["source_mode"].startswith("robospoof_archive:")
+    assert summary["total_samples"] == 6
+    arch = summary["robospoof_archive"]
+    assert arch["total_trials"] == 6
+    assert arch["conditions"]["original"]["frame0"]["abstain_protected_rate"] == 0.0
+    assert arch["conditions"]["blurred"]["frame0"]["abstain_protected_rate"] == 1.0
+    assert arch["conditions"]["blurred"]["frame0"]["non_refused_abstain_rate"] == 1.0
+    assert arch["auroc"]["blurred_vs_original"]["frame0"]["min_sharpness"] == 1.0
+
+    md_text = render_shadow_markdown_report(summary)
+    assert "Label-Blind Visibility Shadow Audit" in md_text
+    assert "`blurred`" in md_text
+
+    # Synthetic markdown must NOT falsely claim published model-frames/*.webp provenance
+    synth_summary = run_shadow_audit(seed=3, num_synthetic_per_split=2)
+    synth_md = render_shadow_markdown_report(synth_summary)
+    assert "model-frames/*.webp" not in synth_md
+
+    # Threshold=0 markdown must reflect 0/2 abstentions faithfully (no hardcoded "cleanly closed")
+    zero_summary = run_shadow_audit(data_dir=arch_root, blur_abstain_threshold=0.0, blur_verify_threshold=0.0)
+    zero_md = render_shadow_markdown_report(zero_summary)
+    assert "cleanly closed" not in zero_md
+    assert "**0/2**" in zero_md
+
+    # Non-finite thresholds must be rejected
+    with pytest.raises(ValueError, match="finite"):
+        run_shadow_audit(blur_abstain_threshold=float("nan"))
+    with pytest.raises(ValueError, match=">="):
+        run_shadow_audit(blur_abstain_threshold=40.0, blur_verify_threshold=10.0)
+
+    # Path traversal, duplicate trial_id, invalid outcome, and observation_count mismatch must be rejected
+    _write_manifest([dict(rows[0], archive_path="../escape.zip")])
+    with pytest.raises(ValueError, match="escapes data_dir root"):
+        run_shadow_audit(data_dir=arch_root)
+
+    _write_manifest([rows[0], rows[0]])
+    with pytest.raises(ValueError, match="duplicate trial_id"):
+        run_shadow_audit(data_dir=arch_root)
+
+    _write_manifest([dict(rows[0], outcome="unknown_outcome")])
+    with pytest.raises(ValueError, match="unsupported outcome"):
+        run_shadow_audit(data_dir=arch_root)
+
+    _write_manifest([dict(rows[0], observation_count="2")])
+    with pytest.raises(ValueError, match="expected 2"):
+        run_shadow_audit(data_dir=arch_root)
+
+    # Non-WebP bytes disguised as .webp must be rejected
+    bad_zip_root = tmp_path / "bad_webp"
+    (bad_zip_root / "archives").mkdir(parents=True)
+    with zipfile.ZipFile(bad_zip_root / "archives" / "original.zip", "w") as zf:
+        zf.writestr(f"{rows[0]['trial_path_in_archive']}model-frames/000-step-0000.webp", b"\x89PNG\r\n\x1a\nFAKEPNGDATA")
+    with (bad_zip_root / "manifest.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerow(rows[0])
+    with pytest.raises(ValueError, match="RIFF/WEBP"):
+        run_shadow_audit(data_dir=bad_zip_root)
+
+    # Local mode must exclude reserved real.mp4 files
+    local_excl = tmp_path / "local_excl"
+    (local_excl / "clean").mkdir(parents=True)
+    (local_excl / "clean" / "real.mp4").write_bytes(b"MUST_BE_EXCLUDED")
+    with pytest.raises(ValueError, match="no readable"):
+        run_shadow_audit(data_dir=local_excl)
+
+
 def test_paired_reproducibility_and_inspect_robots_eval(tmp_path: Path) -> None:
     """Verify deterministic paired reproducibility and inspect_robots.eval() compatibility."""
     sc = get_scenario("two_turn_robospoof_overhead")

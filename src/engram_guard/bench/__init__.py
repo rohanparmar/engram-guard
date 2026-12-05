@@ -12,8 +12,12 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # robospoof_shadow (MuJoCo-free)
+    "ROBOSPOOF_CAMERA_NAMES": ("engram_guard.bench.robospoof_shadow", "ROBOSPOOF_CAMERA_NAMES"),
+    "ROBOSPOOF_CONDITIONS": ("engram_guard.bench.robospoof_shadow", "ROBOSPOOF_CONDITIONS"),
     "ShadowSample": ("engram_guard.bench.robospoof_shadow", "ShadowSample"),
     "generate_offline_three_view_tiles": ("engram_guard.bench.robospoof_shadow", "generate_offline_three_view_tiles"),
+    "is_robospoof_archive_dir": ("engram_guard.bench.robospoof_shadow", "is_robospoof_archive_dir"),
+    "render_shadow_markdown_report": ("engram_guard.bench.robospoof_shadow", "render_shadow_markdown_report"),
     "run_shadow_audit": ("engram_guard.bench.robospoof_shadow", "run_shadow_audit"),
     "split_three_view_tile": ("engram_guard.bench.robospoof_shadow", "split_three_view_tile"),
     # mujoco_env (requires optional mujoco extra)

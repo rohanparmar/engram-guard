@@ -10,4 +10,7 @@ build/
 *.sqlite-wal
 *.sqlite-shm
 .engram_guard/
-results/
+.robospoof_cache/
+results/*
+!results/benchmark_report.md
+!results/robospoof_real_900_report.md
