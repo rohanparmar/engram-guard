@@ -30,7 +30,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import cv2
-import mujoco
+try:
+    import mujoco
+except ModuleNotFoundError:  # pragma: no cover - optional extra for simulation bench
+    mujoco = None  # type: ignore[assignment]
 import numpy as np
 from inspect_robots.embodiment import (
     AUTO_RESET,
@@ -800,6 +803,11 @@ class EngramMuJoCoTableEmbodiment(EmbodimentBase):
         terminate_on_violation: bool = True,
         seed: int = 0,
     ) -> None:
+        if mujoco is None:
+            raise ModuleNotFoundError(
+                "mujoco is required for engram_mujoco_table; install with "
+                "`uv pip install 'engram-guard[mujoco]'`"
+            )
         if layout not in LAYOUTS:
             raise ValueError(f"unknown layout {layout!r}; expected one of {sorted(LAYOUTS)}")
         self.layout_name = layout
