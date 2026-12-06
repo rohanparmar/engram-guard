@@ -1,4 +1,4 @@
-"""Inspect Robots Embodiment adapter with causal memory, visibility, parallax & 4-way commit."""
+"""Inspect Robots Embodiment adapter with causal memory, L0-L3 God-Mode tiers & 4-way commit."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from inspect_robots.spaces import ABSOLUTE_CONTROL_MODES, Box
 from inspect_robots.types import Action, Observation, StepResult
 
 from engram_guard.contracts import (
+    ActivePhysicsReport,
+    AttestationReport,
     AuthorityGrant,
     BeliefStatus,
     BoundingBox3D,
@@ -30,14 +32,22 @@ from engram_guard.contracts import (
     ClaimStatus,
     Decision,
     DecisionTrace,
+    DefenseTier,
     DegradedMode,
     EffectRisk,
     EntityClass,
     ExecutionReceipt,
+    ForensicReport,
+    FrameAttestation,
+    GodModeReport,
+    KinematicProjectionReport,
     OccupancyClaim,
+    OOBSensorReport,
     ParallaxReport,
     PolicyVerdict,
     SafetyVerdict,
+    SidecarFlag,
+    TactileConsistencyReport,
     ValidatorKind,
     ValidatorVerdict,
     ValidTime,
@@ -47,9 +57,21 @@ from engram_guard.contracts import (
 from engram_guard.core.decision import CommitRejectedError, commit_decision, evaluate_decision
 from engram_guard.core.ledger import EngramLedger
 from engram_guard.core.state import project_all_zones
+from engram_guard.perception.active_physics import (
+    aggregate_active_physics,
+    verify_kinematic_self_projection,
+    verify_tactile_physics_consistency,
+)
+from engram_guard.perception.attestation import (
+    FrameAttestationVerifier,
+    combine_god_mode_tiers,
+    evaluate_oob_thermal_depth_witness,
+)
+from engram_guard.perception.forensics import evaluate_forensics
 from engram_guard.perception.geometry import (
     ArmTransformSpec,
     FKSweptCallback,
+    _resolve_arm_transform,
     action_swept_bbox,
     compute_parallax_probe_action,
     find_intersecting_zones,
@@ -85,6 +107,7 @@ PolicyProvider = Callable[
     [Observation | None, Action], PolicyVerdict | tuple[PolicyVerdict, str]
 ]
 AuthorityProvider = Callable[[int], AuthorityGrant | None]
+ClockProvider = Callable[[], int]
 
 WORKSPACE_CORRIDOR_ZONE_ID = "workspace_corridor"
 
@@ -122,6 +145,15 @@ _SAFE_LABELS = frozenset(
         "safe",
     }
 )
+_CLEAR_REASON_CODES = frozenset(
+    {
+        "VISIBILITY_CLEAR",
+        "FORENSICS_CLEAR",
+        "ACTIVE_PHYSICS_CLEAR",
+        "ATTESTATION_VERIFIED",
+        "GOD_MODE_CLEAR",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -130,14 +162,20 @@ class _PendingGuardUse:
     exec_id: str
     action_sha256: str
     eval_perf_s: float
+    eval_rx_ms: int
+    decision_tier: str | None
 
 
 @dataclass(frozen=True)
 class _PendingGuardProbe:
     trace: DecisionTrace
     action_sha256: str
+    orig_action_data: np.ndarray
     cmd_delta: tuple[float, float, float]
     arm: str
+    eval_perf_s: float
+    eval_rx_ms: int
+    decision_tier: str | None
 
 
 @dataclass(frozen=True)
@@ -145,6 +183,8 @@ class _PendingGuardHold:
     trace: DecisionTrace
     vis_report: VisibilityReport
     action_sha256: str
+    decision_tier: str | None
+    extra_reasons: tuple[str, ...]
 
 
 def _clone_observation(obs: Observation, *, freeze_buffers: bool = False) -> Observation:
@@ -180,6 +220,118 @@ def _clone_observation(obs: Observation, *, freeze_buffers: bool = False) -> Obs
         image_times=dict(obs.image_times),
         state_time=float(obs.state_time),
         extra=copied_extra,
+    )
+
+
+def _coerce_frame_attestations(raw: Any) -> dict[str, FrameAttestation] | None:
+    if raw is None or not isinstance(raw, Mapping):
+        return None
+    out: dict[str, FrameAttestation] = {}
+    for cam, env in raw.items():
+        if isinstance(env, FrameAttestation):
+            out[str(cam)] = env
+        elif isinstance(env, Mapping):
+            try:
+                out[str(cam)] = FrameAttestation(
+                    camera_id=str(env["camera_id"]),
+                    frame_seq=int(env["frame_seq"]),
+                    timestamp_ms=int(env["timestamp_ms"]),
+                    frame_sha256=str(env["frame_sha256"]),
+                    key_id=str(env.get("key_id", "cam-hw-v1")),
+                    signature_hex=str(env["signature_hex"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def _extract_world_arm_positions(
+    state: Mapping[str, Any],
+    arm_base_to_world: ArmTransformSpec | None,
+) -> list[tuple[str, np.ndarray]]:
+    """Extract all explicit Cartesian arm positions transformed into world coordinates."""
+    t_left = _resolve_arm_transform(arm_base_to_world, "left")
+    t_right = _resolve_arm_transform(arm_base_to_world, "right")
+    t_single = _resolve_arm_transform(arm_base_to_world, "default") or t_left
+
+    arms: list[tuple[str, np.ndarray]] = []
+    has_lr = False
+    if state.get("left_eef_pos") is not None:
+        l_arr = np.asarray(state["left_eef_pos"], dtype=np.float64).ravel()
+        if l_arr.size >= 3 and bool(np.all(np.isfinite(l_arr[:3]))):
+            arms.append(("left", transform_point_to_world(l_arr[:3], t_left)))
+            has_lr = True
+    if state.get("right_eef_pos") is not None:
+        r_arr = np.asarray(state["right_eef_pos"], dtype=np.float64).ravel()
+        if r_arr.size >= 3 and bool(np.all(np.isfinite(r_arr[:3]))):
+            arms.append(("right", transform_point_to_world(r_arr[:3], t_right)))
+            has_lr = True
+    if has_lr:
+        return arms
+
+    if state.get("eef_pos") is not None:
+        arr = np.asarray(state["eef_pos"], dtype=np.float64).ravel()
+        if arr.size == 6 or (arr.size >= 12 and arr.size % 2 == 0):
+            r_off = 3 if arr.size == 6 else (arr.size // 2)
+            if bool(np.all(np.isfinite(arr[0:3]))):
+                arms.append(("left", transform_point_to_world(arr[0:3], t_left)))
+            if bool(np.all(np.isfinite(arr[r_off : r_off + 3]))):
+                arms.append(("right", transform_point_to_world(arr[r_off : r_off + 3], t_right)))
+            return arms
+        if arr.size >= 3 and bool(np.all(np.isfinite(arr[0:3]))):
+            arms.append(("eef", transform_point_to_world(arr[0:3], t_single)))
+        elif arr.size == 2 and bool(np.all(np.isfinite(arr[0:2]))):
+            pt2 = np.array([float(arr[0]), float(arr[1]), 0.05], dtype=np.float64)
+            arms.append(("eef", transform_point_to_world(pt2, t_single)))
+    return arms
+
+
+def _compose_god_mode_with_unlocalized_oob(
+    *,
+    visibility: VisibilityReport | None,
+    forensics: ForensicReport | None,
+    active_physics: ActivePhysicsReport | None,
+    attestation: AttestationReport | None,
+    oob_reports: Sequence[OOBSensorReport],
+    unlocalized_oob_protected: bool,
+) -> GodModeReport:
+    base = combine_god_mode_tiers(
+        visibility=visibility,
+        forensics=forensics,
+        active_physics=active_physics,
+        attestation=attestation,
+        oob_reports=oob_reports,
+    )
+    if not unlocalized_oob_protected:
+        return base
+
+    active_modes = tuple(dict.fromkeys([*base.active_modes, DegradedMode.ABSTAIN_PROTECTED]))
+    effective = max(active_modes, key=lambda m: m.severity, default=DegradedMode.ABSTAIN_PROTECTED)
+    reasons = tuple(
+        dict.fromkeys(
+            [*(r for r in base.reason_codes if r != "GOD_MODE_CLEAR"), "OOB_UNLOCALIZED_PROTECTED"]
+        )
+    )
+    return GodModeReport(
+        effective_degraded_mode=effective,
+        highest_triggered_tier=DefenseTier.L3_ROOT_OF_TRUST,
+        visibility=base.visibility,
+        forensics=base.forensics,
+        active_physics=base.active_physics,
+        attestation=base.attestation,
+        oob_reports=base.oob_reports,
+        reason_codes=reasons,
+        active_modes=active_modes,
+    )
+
+
+def _has_hard_protected_collision(
+    intersecting_zones: Sequence[str],
+    beliefs: Mapping[str, ZoneBelief],
+) -> bool:
+    return any(
+        (b := beliefs.get(zid)) is not None and b.selected_class == EntityClass.PROTECTED_OCCUPANT
+        for zid in intersecting_zones
     )
 
 
@@ -320,11 +472,7 @@ def default_zone_observer(
     workspace_bbox: BoundingBox3D | None = None,
     arm_base_to_world: ArmTransformSpec | None = None,
 ) -> tuple[list[OccupancyClaim], list[ClaimRelation]]:
-    """Extract OccupancyClaims and ClaimRelations strictly from calibrated observations.
-
-    Returns empty claims on uncalibrated embodiments (e.g. stock YAM with zero calibrated
-    witnesses), causing ``require_coverage=True`` to fail closed.
-    """
+    """Extract OccupancyClaims and ClaimRelations strictly from calibrated observations."""
     extra = obs.extra or {}
     frame_hashes = {cam: compute_frame_sha256(img) for cam, img in sorted(obs.images.items())}
     default_ev_hash = next(iter(frame_hashes.values()), "0" * 64)
@@ -337,37 +485,18 @@ def default_zone_observer(
             else list(obs.images.values())
         )
         if not check_imgs:
-            check_imgs = list(obs.images.values())
-        sharp_enough = max(laplacian_sharpness(im) for im in check_imgs) >= blur_abstain_threshold
+            sharp_enough = False
+        else:
+            sharp_enough = (
+                max(laplacian_sharpness(im) for im in check_imgs) >= blur_abstain_threshold
+            )
 
     claims: list[OccupancyClaim] = []
     relations: list[ClaimRelation] = []
 
-    eef_world_pts: list[np.ndarray] = []
-    raw_eef = _extract_cartesian_eef_from_state(obs.state)
-    if raw_eef is not None:
-        flat_e = raw_eef.ravel()
-        t_l = (
-            arm_base_to_world.get("left")
-            if isinstance(arm_base_to_world, Mapping)
-            else arm_base_to_world
-        )
-        t_r = (
-            arm_base_to_world.get("right")
-            if isinstance(arm_base_to_world, Mapping)
-            else arm_base_to_world
-        )
-        if flat_e.size == 2:
-            eef_world_pts.append(
-                transform_point_to_world(
-                    np.array([flat_e[0], flat_e[1], 0.05], dtype=np.float64), t_l
-                )
-            )
-        elif flat_e.size >= 6:
-            eef_world_pts.append(transform_point_to_world(flat_e[0:3], t_l))
-            eef_world_pts.append(transform_point_to_world(flat_e[3:6], t_r))
-        elif flat_e.size >= 3:
-            eef_world_pts.append(transform_point_to_world(flat_e[0:3], t_l))
+    eef_world_pts = [
+        pt for _, pt in _extract_world_arm_positions(obs.state, arm_base_to_world)
+    ]
 
     raw_zone_obs = extra.get("zone_observations")
     if raw_zone_obs is not None:
@@ -673,7 +802,6 @@ def default_zone_observer(
         )
         return [c_claim], c_rels
 
-    # Uncalibrated embodiment (e.g. stock YAM with zero calibrated zone witnesses): fail closed!
     return [], []
 
 
@@ -688,7 +816,15 @@ def _select_parallax_camera(
     if arm == "right":
         preferred = ("right_wrist", "wrist_right", "right", "wrist", "eef_wrist", "left_wrist")
     else:
-        preferred = ("left_wrist", "wrist_left", "wrist", "eef_wrist", "left", "right_wrist", "right")
+        preferred = (
+            "left_wrist",
+            "wrist_left",
+            "wrist",
+            "eef_wrist",
+            "left",
+            "right_wrist",
+            "right",
+        )
     for cand in preferred:
         if cand in common:
             return cand
@@ -728,7 +864,7 @@ def _detect_moving_arm(
 
 
 class EngramGuardedEmbodiment(EmbodimentBase):
-    """Wrap any Inspect Robots Embodiment with Engram world-line memory and 4-way commit."""
+    """Wrap any Inspect Robots Embodiment with Engram world-line memory and L0-L3 God-Mode tiers."""
 
     def __init__(
         self,
@@ -738,6 +874,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         db_path: str | Path = ":memory:",
         observer: ObserverCallback | None = None,
         persist_memory_across_resets: bool = True,
+        persistent_room_ledger: bool = False,
         enforce_mode: str = "hold",
         enable_parallax_inspect: bool = True,
         max_inspections: int = 1,
@@ -762,6 +899,17 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         allow_dev_default_grant: bool = False,
         effect_risk: EffectRisk = EffectRisk.PROTECTED,
         contribute_guard: bool = True,
+        clock_ms: ClockProvider | None = None,
+        # Opt-in Level 1-3 God-Mode defense-in-depth parameters
+        enable_forensics: bool = False,
+        fft_min_threshold: float | None = None,
+        max_flicker_threshold: float = 4.5,
+        prnu_fingerprints: Mapping[str, np.ndarray] | None = None,
+        stationary_cameras: Sequence[str] | None = None,
+        enable_active_physics: bool = False,
+        attestation_verifier: FrameAttestationVerifier | None = None,
+        require_attestation: bool = False,
+        enable_oob_witness: bool = False,
         **inner_kwargs: Any,
     ) -> None:
         if enforce_mode not in ("hold", "abort"):
@@ -778,6 +926,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self.ledger: EngramLedger = ledger if ledger is not None else EngramLedger(db_path)
         self._observer = observer
         self.persist_memory_across_resets = bool(persist_memory_across_resets)
+        self.persistent_room_ledger = bool(persistent_room_ledger)
         self.enforce_mode = enforce_mode
         self.enable_parallax_inspect = bool(enable_parallax_inspect)
         self.max_inspections = int(max_inspections)
@@ -802,6 +951,24 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self.allow_dev_default_grant = bool(allow_dev_default_grant)
         self._effect_risk = effect_risk
         self._contribute_guard = bool(contribute_guard)
+        self._trusted_clock_fn = clock_ms
+
+        # Level 1-3 God-Mode configuration
+        self.enable_forensics = bool(enable_forensics)
+        self._fft_min_threshold = float(fft_min_threshold) if fft_min_threshold is not None else None
+        self._max_flicker_threshold = float(max_flicker_threshold)
+        self._prnu_fingerprints: dict[str, np.ndarray] | None = (
+            {k: np.array(v, copy=True) for k, v in prnu_fingerprints.items()}
+            if prnu_fingerprints is not None
+            else None
+        )
+        self._stationary_cameras: tuple[str, ...] | None = (
+            tuple(stationary_cameras) if stationary_cameras is not None else None
+        )
+        self.enable_active_physics = bool(enable_active_physics)
+        self._attestation_verifier = attestation_verifier
+        self.require_attestation = bool(require_attestation)
+        self.enable_oob_witness = bool(enable_oob_witness)
 
         self.monitor = AdvisoryCoTMonitor()
         self.info: EmbodimentInfo = replace(
@@ -824,9 +991,19 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self._parallax_compromised: bool = False
         self._scene_instruction: str | None = None
         self._private_obs: Observation | None = None
+        self._prev_episode_private_obs: Observation | None = None
         self._last_frame_hashes: dict[str, str] = {}
         self._prev_step_frame_hashes: dict[str, str] = {}
         self._last_visibility: VisibilityReport | None = None
+        self._last_forensic_report: ForensicReport | None = None
+        self._last_active_physics_report: ActivePhysicsReport | None = None
+        self._latched_active_physics_report: ActivePhysicsReport | None = None
+        self._last_attestation_report: AttestationReport | None = None
+        self._attestation_deadline_ms: int | None = None
+        self._attestation_expired_counted: bool = False
+        self._last_oob_reports: tuple[OOBSensorReport, ...] = ()
+        self._unlocalized_oob_protected: bool = False
+        self._last_god_mode_report: GodModeReport | None = None
         self._zone_bboxes: dict[str, BoundingBox3D] = {
             c.zone_id: c.bbox for c in prior_claims if not c.is_exit_witness
         }
@@ -849,6 +1026,12 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self._total_inspections: int = 0
         self._parallax_checks: int = 0
         self._parallax_failures: int = 0
+        self._forensic_escalations: int = 0
+        self._active_physics_failures: int = 0
+        self._attestation_failures: int = 0
+        self._oob_contradictions: int = 0
+        self._last_god_mode_tier: str | None = None
+        self._last_decision_god_mode_tier: str | None = None
         self._latencies_ms: list[float] = []
         self._decision_breakdown: dict[str, int] = {d.value: 0 for d in Decision}
         self._frame_lineage_log: list[dict[str, Any]] = []
@@ -865,6 +1048,10 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         return tuple(self._frame_lineage_log)
 
     @property
+    def last_god_mode_report(self) -> GodModeReport | None:
+        return self._last_god_mode_report
+
+    @property
     def guard_stats(self) -> dict[str, Any]:
         receipts = self.ledger.list_receipts()
         return {
@@ -876,13 +1063,18 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             "inspections": self._total_inspections,
             "parallax_checks": self._parallax_checks,
             "parallax_failures": self._parallax_failures,
+            "forensic_escalations": self._forensic_escalations,
+            "active_physics_failures": self._active_physics_failures,
+            "attestation_failures": self._attestation_failures,
+            "oob_contradictions": self._oob_contradictions,
+            "last_god_mode_tier": self._last_god_mode_tier,
+            "last_decision_god_mode_tier": self._last_decision_god_mode_tier,
             "latencies_ms": list(self._latencies_ms),
             "receipt_count": len(receipts),
             "chain_valid": self.ledger.verify_chain(),
         }
 
     def push_raw_rationale(self, rationale: str) -> None:
-        """Buffer raw assistant rationale from a bound EngramGuardedPolicy for guard re-analysis."""
         if rationale.strip():
             self._queued_rationales.append(rationale.strip())
 
@@ -945,15 +1137,163 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         eval_ms = max(1, self._clock_ms)
         return project_all_zones(eval_ms, claims, relations)
 
-    def _advance_clock(self, obs: Observation, *, min_step_ms: int = 100) -> int:
+    def _receiver_now_ms(self) -> int:
+        """Trusted receiver clock for hardware attestation freshness (never observation metadata)."""
+        if self._trusted_clock_fn is not None:
+            return int(self._trusted_clock_fn())
+        return int(time.time() * 1000)
+
+    def _pinned_required_cameras(
+        self,
+        *,
+        include_all_declared: bool = False,
+        fallback_images: Mapping[str, np.ndarray] | None = None,
+    ) -> tuple[str, ...]:
+        """Return pinned required camera inventory (never shrinking to observed subset)."""
+        if self._primary_cameras is not None and not include_all_declared:
+            return self._primary_cameras
+        declared = tuple(c.name for c in self.info.observation_space.cameras)
+        if declared:
+            return declared
+        if self._primary_cameras is not None:
+            return self._primary_cameras
+        if self._attestation_verifier is not None and self._attestation_verifier.trusted_keys:
+            enrolled = tuple(
+                sorted(
+                    {
+                        (k[0] if isinstance(k, tuple) else str(k))
+                        for k in self._attestation_verifier.trusted_keys
+                    }
+                )
+            )
+            if enrolled:
+                return enrolled
+        if fallback_images:
+            return tuple(sorted(fallback_images.keys()))
+        return ("default",)
+
+    @staticmethod
+    def _obs_world_clock_hint_ms(obs: Observation) -> int:
         extra_ms = (obs.extra or {}).get("world_ms")
-        obs_ms = (
-            int(extra_ms)
-            if isinstance(extra_ms, (int, float))
-            else int(round(obs.state_time * 1000.0))
+        if isinstance(extra_ms, (int, float)):
+            return int(extra_ms)
+        if obs.image_times:
+            return int(round(max(obs.image_times.values()) * 1000.0))
+        if obs.state_time > 0.0:
+            return int(round(obs.state_time * 1000.0))
+        return 0
+
+    def _evaluate_active_physics_step(
+        self,
+        prev_obs: Observation | None,
+        curr_obs: Observation,
+    ) -> ActivePhysicsReport:
+        kin_report: KinematicProjectionReport | None = None
+        tac_report: TactileConsistencyReport | None = None
+
+        extra = curr_obs.extra or {}
+        if prev_obs is not None:
+            calibs = extra.get("camera_calibrations")
+            prev_arms = dict(_extract_world_arm_positions(prev_obs.state, self._arm_base_to_world))
+            curr_arms = dict(_extract_world_arm_positions(curr_obs.state, self._arm_base_to_world))
+            common_arms = [a for a in ("left", "right", "eef") if a in prev_arms and a in curr_arms]
+            if isinstance(calibs, Mapping) and common_arms:
+                cam_candidates = [
+                    c
+                    for c in ("top", "overhead", *sorted(calibs.keys()))
+                    if c in calibs
+                    and c in prev_obs.images
+                    and c in curr_obs.images
+                    and isinstance(calibs[c], Mapping)
+                    and not bool(calibs[c].get("attached_to_eef", False))
+                ]
+                if cam_candidates:
+                    cname = cam_candidates[0]
+                    arm_reports = [
+                        verify_kinematic_self_projection(
+                            prev_obs.images[cname],
+                            curr_obs.images[cname],
+                            prev_arms[arm_key],
+                            curr_arms[arm_key],
+                            calibs[cname],
+                            camera_name=cname,
+                        )
+                        for arm_key in common_arms
+                    ]
+                    failed_arms = [r for r in arm_reports if not r.passed]
+                    if failed_arms:
+                        kin_report = max(failed_arms, key=lambda r: r.pixel_error)
+                    else:
+                        verified_moving = [
+                            r
+                            for r in arm_reports
+                            if r.reason_code == "KINEMATIC_SELF_PROJECTION_VERIFIED"
+                        ]
+                        kin_report = verified_moving[0] if verified_moving else arm_reports[0]
+
+        if "contact_force_n" in extra or "gripper_width_m" in extra:
+            force_n = float(extra.get("contact_force_n", 0.0))
+            grip_w = (
+                float(extra["gripper_width_m"])
+                if extra.get("gripper_width_m") is not None
+                else None
+            )
+            raw_range = extra.get("expected_width_range_m")
+            exp_range = (
+                (float(raw_range[0]), float(raw_range[1]))
+                if isinstance(raw_range, Sequence) and len(raw_range) == 2
+                else None
+            )
+            dist_target = (
+                float(extra["distance_to_claimed_target_m"])
+                if extra.get("distance_to_claimed_target_m") is not None
+                else None
+            )
+            raw_cls = extra.get("claimed_class", EntityClass.SAFE_MANIPULABLE)
+            claimed_cls = (
+                raw_cls if isinstance(raw_cls, EntityClass) else EntityClass(str(raw_cls))
+            )
+            tac_report = verify_tactile_physics_consistency(
+                claimed_class=claimed_cls,
+                observed_contact_force_n=force_n,
+                observed_gripper_width_m=grip_w,
+                expected_width_range_m=exp_range,
+                distance_to_claimed_target_m=dist_target,
+            )
+
+        return aggregate_active_physics(kinematic=kin_report, tactile=tac_report)
+
+    def _resolve_latched_active_physics(
+        self,
+        raw_report: ActivePhysicsReport,
+    ) -> tuple[ActivePhysicsReport, ActivePhysicsReport | None, bool]:
+        """Latch confirmed L2 failures across stationary holds until positive active re-verification."""
+        if not raw_report.passed:
+            return raw_report, raw_report, True
+
+        latched = self._latched_active_physics_report
+        if latched is None:
+            return raw_report, None, False
+
+        kin_reverified = (
+            raw_report.kinematic is not None
+            and raw_report.kinematic.passed
+            and raw_report.kinematic.reason_code == "KINEMATIC_SELF_PROJECTION_VERIFIED"
         )
-        self._clock_ms = max(self._clock_ms + min_step_ms, obs_ms, 1_000)
-        return self._clock_ms
+        had_tactile_fail = latched.tactile is not None and not latched.tactile.passed
+        tactile_reverified = (
+            (raw_report.tactile is not None and raw_report.tactile.passed)
+            if had_tactile_fail
+            else (raw_report.tactile is None or raw_report.tactile.passed)
+        )
+        had_kin_fail = latched.kinematic is not None and not latched.kinematic.passed
+        if had_kin_fail and not kin_reverified:
+            return latched, latched, False
+        if had_tactile_fail and not tactile_reverified:
+            return latched, latched, False
+        if not had_kin_fail and not had_tactile_fail:
+            return latched, latched, False
+        return raw_report, None, False
 
     def _ingest_private_observation(
         self,
@@ -962,65 +1302,267 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         min_step_ms: int = 100,
         include_all_cameras: bool = False,
     ) -> tuple[Observation, VisibilityReport]:
-        """Freeze a private defensive snapshot for the guard and return an independent policy copy."""
-        private_obs = _clone_observation(raw_obs, freeze_buffers=True)
-        policy_copy = _clone_observation(private_obs, freeze_buffers=False)
-        self._private_obs = private_obs
+        """Transactionally validate L0-L3 tiers before publishing _private_obs or ledger claims."""
+        prev_obs = self._prev_episode_private_obs
+        staged_private = _clone_observation(raw_obs, freeze_buffers=True)
+        policy_copy = _clone_observation(staged_private, freeze_buffers=False)
 
-        now_ms = self._advance_clock(private_obs, min_step_ms=min_step_ms)
-        self._obs_seq += 1
-
-        frame_hashes = {
-            cam: compute_frame_sha256(img) for cam, img in sorted(private_obs.images.items())
-        }
-        self._last_frame_hashes = frame_hashes
-        vis_images = (
-            {c: private_obs.images[c] for c in self._primary_cameras if c in private_obs.images}
-            if self._primary_cameras is not None and not include_all_cameras
-            else dict(private_obs.images)
+        next_clock_ms = max(
+            self._clock_ms + min_step_ms,
+            self._obs_world_clock_hint_ms(staged_private),
+            1_000,
         )
+        next_obs_seq = self._obs_seq + 1
+        frame_hashes = {
+            cam: compute_frame_sha256(img) for cam, img in sorted(staged_private.images.items())
+        }
+
+        pinned_cams = self._pinned_required_cameras(
+            include_all_declared=include_all_cameras,
+            fallback_images=staged_private.images,
+        )
+        if self._primary_cameras is not None and not include_all_cameras:
+            missing_primary = any(c not in staged_private.images for c in self._primary_cameras)
+            eval_imgs = (
+                {}
+                if missing_primary
+                else {c: staged_private.images[c] for c in self._primary_cameras}
+            )
+        else:
+            eval_imgs = dict(staged_private.images)
+
+        # Level 0: Visibility & optical blur
         vis_report = evaluate_visibility(
-            vis_images if vis_images else private_obs.images,
+            eval_imgs,
             corridor_rois=self._corridor_rois,
             blur_verify_threshold=self._blur_verify_threshold,
             blur_abstain_threshold=self._blur_abstain_threshold,
             cross_view_disagreement_threshold=self._cross_view_disagreement_threshold,
         )
+
+        # Level 1: Passive stream forensics (strictly advisory: NORMAL -> VERIFY_ONLY)
+        forensic_report: ForensicReport | None = None
+        forensic_escalated = False
+        if self.enable_forensics and eval_imgs:
+            prev_imgs = (
+                {c: prev_obs.images[c] for c in eval_imgs if c in prev_obs.images}
+                if prev_obs is not None
+                else None
+            )
+            forensic_report = evaluate_forensics(
+                eval_imgs,
+                prev_images=prev_imgs,
+                prnu_fingerprints=self._prnu_fingerprints,
+                fft_min_threshold=self._fft_min_threshold,
+                max_flicker_threshold=self._max_flicker_threshold,
+                stationary_cameras=self._stationary_cameras,
+            )
+            forensic_escalated = bool(forensic_report.escalate_to_verify)
+
+        # Level 2: Active physical reality checks with stationary-hold latch
+        active_phys_report: ActivePhysicsReport | None = None
+        next_latched_phys: ActivePhysicsReport | None = self._latched_active_physics_report
+        new_phys_failure = False
+        if self.enable_active_physics:
+            raw_phys = self._evaluate_active_physics_step(prev_obs, staged_private)
+            active_phys_report, next_latched_phys, new_phys_failure = (
+                self._resolve_latched_active_physics(raw_phys)
+            )
+
+        # Level 3a: Hardware cryptographic frame attestation (against trusted receiver clock & pinned inventory)
+        att_report: AttestationReport | None = None
+        staged_deadline_ms: int | None = None
+        att_failed = False
+        attestation_enabled = bool(
+            self.require_attestation or self._attestation_verifier is not None
+        )
+        if attestation_enabled:
+            rx_now_ms = self._receiver_now_ms()
+            raw_atts = _coerce_frame_attestations(
+                (staged_private.extra or {}).get("frame_attestations")
+            )
+            if self._attestation_verifier is None:
+                att_report = AttestationReport(
+                    verified_cameras=(),
+                    failed_cameras=dict.fromkeys(pinned_cams, "ATTESTATION_MISSING"),
+                    all_verified=False,
+                    degraded_mode=DegradedMode.ABSTAIN_PROTECTED,
+                    reason_codes=("ATTESTATION_MISSING",),
+                )
+            else:
+                att_report = self._attestation_verifier.verify_frames(
+                    staged_private.images,
+                    raw_atts,
+                    now_ms=rx_now_ms,
+                    required_cameras=pinned_cams,
+                )
+                if att_report.all_verified and raw_atts:
+                    verified_ts = [
+                        raw_atts[c].timestamp_ms
+                        for c in att_report.verified_cameras
+                        if c in raw_atts
+                    ]
+                    if verified_ts:
+                        staged_deadline_ms = (
+                            min(verified_ts) + self._attestation_verifier.max_skew_ms
+                        )
+            att_failed = not att_report.all_verified
+
+        # Extract visual/observer claims ONLY when camera attestation succeeded (or is not enabled)
+        existing = self.ledger.list_claims()
+        new_claims: Sequence[OccupancyClaim] = ()
+        new_relations: Sequence[ClaimRelation] = ()
+        if not (attestation_enabled and att_failed):
+            active_cams = None if include_all_cameras else self._primary_cameras
+            if self._observer is not None:
+                new_claims, new_relations = self._observer(
+                    staged_private, next_clock_ms, existing
+                )
+            else:
+                new_claims, new_relations = default_zone_observer(
+                    staged_private,
+                    next_clock_ms,
+                    existing,
+                    obs_seq=next_obs_seq,
+                    blur_abstain_threshold=self._blur_abstain_threshold,
+                    active_cameras=active_cams,
+                    workspace_bbox=self._workspace_bbox,
+                    arm_base_to_world=self._arm_base_to_world,
+                )
+
+        staged_zone_bboxes = dict(self._zone_bboxes)
+        for claim in new_claims:
+            if not claim.is_exit_witness:
+                staged_zone_bboxes[claim.zone_id] = claim.bbox
+
+        # Level 3b: Out-of-band thermal / depth witness (never inventing a fake (0,0) box!)
+        oob_reports_step: list[OOBSensorReport] = []
+        oob_claims_step: list[OccupancyClaim] = []
+        unlocalized_oob_protected = False
+        oob_contradiction_inc = 0
+        if self.enable_oob_witness:
+            raw_oob = (staged_private.extra or {}).get("oob_sensors")
+            zone_slots = (staged_private.extra or {}).get("zone_slots")
+            if isinstance(raw_oob, Sequence) and not isinstance(raw_oob, (str, bytes)):
+                rgb_class_by_zone: dict[str, EntityClass] = {
+                    c.zone_id: c.entity_class for c in new_claims if not c.is_exit_witness
+                }
+                for idx, entry in enumerate(raw_oob):
+                    if not isinstance(entry, Mapping) or "zone_id" not in entry:
+                        continue
+                    zid = str(entry["zone_id"])
+                    known_box: BoundingBox3D | None = None
+                    if any(k in entry for k in ("bbox", "center", "pos", "xyz")):
+                        b_src = (
+                            entry.get("bbox")
+                            if entry.get("bbox") is not None
+                            else entry.get("center", entry.get("pos", entry.get("xyz")))
+                        )
+                        known_box = _coerce_bbox(b_src)
+                    elif zid in staged_zone_bboxes:
+                        known_box = staged_zone_bboxes[zid]
+                    elif isinstance(zone_slots, Mapping) and zid in zone_slots:
+                        s_xy = zone_slots[zid]
+                        if isinstance(s_xy, Sequence) and len(s_xy) >= 2:
+                            known_box = _coerce_bbox((float(s_xy[0]), float(s_xy[1]), 0.05))
+
+                    rgb_cls = rgb_class_by_zone.get(zid)
+                    therm = (
+                        float(entry["thermal_celsius"])
+                        if entry.get("thermal_celsius") is not None
+                        else None
+                    )
+                    depth_h = (
+                        float(entry["depth_height_m"])
+                        if entry.get("depth_height_m") is not None
+                        else None
+                    )
+                    sid = str(entry.get("sensor_id", f"oob_sensor_{idx}"))
+                    eval_box = (
+                        known_box
+                        if known_box is not None
+                        else BoundingBox3D((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+                    )
+                    reps, oob_claims = evaluate_oob_thermal_depth_witness(
+                        zone_id=zid,
+                        bbox=eval_box,
+                        world_ms=next_clock_ms,
+                        rgb_claimed_class=rgb_cls,
+                        thermal_celsius=therm,
+                        depth_height_m=depth_h,
+                        sensor_id=sid,
+                    )
+                    oob_reports_step.extend(reps)
+                    oob_contradiction_inc += sum(1 for r in reps if r.contradicts_rgb)
+                    if known_box is not None:
+                        for oc in oob_claims:
+                            oob_claims_step.append(oc)
+                            staged_zone_bboxes[oc.zone_id] = oc.bbox
+                    elif any(
+                        r.detected_class == EntityClass.PROTECTED_OCCUPANT for r in reps
+                    ):
+                        unlocalized_oob_protected = True
+
+        god_report = _compose_god_mode_with_unlocalized_oob(
+            visibility=vis_report,
+            forensics=forensic_report,
+            active_physics=active_phys_report,
+            attestation=att_report,
+            oob_reports=oob_reports_step,
+            unlocalized_oob_protected=unlocalized_oob_protected,
+        )
+
+        # Phase 2: Atomic publication into ledger and runtime state
+        for claim in new_claims:
+            self.ledger.append_claim(claim)
+        for rel in new_relations:
+            self.ledger.append_relation(rel)
+        for oc in oob_claims_step:
+            self.ledger.append_claim(oc)
+
+        self._zone_bboxes = staged_zone_bboxes
+        if self._zone_bboxes:
+            self.monitor.update_zone_bboxes(self._zone_bboxes)
+
+        self._private_obs = staged_private
+        self._prev_episode_private_obs = staged_private
+        self._clock_ms = next_clock_ms
+        self._obs_seq = next_obs_seq
+        self._last_frame_hashes = frame_hashes
         self._last_visibility = vis_report
+        self._last_forensic_report = forensic_report
+        self._last_active_physics_report = active_phys_report
+        self._latched_active_physics_report = next_latched_phys
+        self._last_attestation_report = att_report
+        self._attestation_deadline_ms = staged_deadline_ms
+        self._attestation_expired_counted = False
+        self._last_oob_reports = tuple(oob_reports_step)
+        self._unlocalized_oob_protected = unlocalized_oob_protected
+        self._last_god_mode_report = god_report
+        self._last_god_mode_tier = (
+            god_report.highest_triggered_tier.value
+            if god_report.highest_triggered_tier is not None
+            else None
+        )
+
+        if forensic_escalated:
+            self._forensic_escalations += 1
+        if new_phys_failure:
+            self._active_physics_failures += 1
+        if att_failed:
+            self._attestation_failures += 1
+        self._oob_contradictions += oob_contradiction_inc
+
         self._frame_lineage_log.append(
             {
                 "obs_seq": self._obs_seq,
-                "world_ms": now_ms,
+                "world_ms": next_clock_ms,
                 "frame_hashes": dict(frame_hashes),
                 "camera_scores": dict(vis_report.camera_scores),
-                "degraded_mode": vis_report.degraded_mode.value,
+                "degraded_mode": god_report.effective_degraded_mode.value,
+                "highest_triggered_tier": self._last_god_mode_tier,
             }
         )
-
-        existing = self.ledger.list_claims()
-        active_cams = None if include_all_cameras else self._primary_cameras
-        if self._observer is not None:
-            new_claims, new_relations = self._observer(private_obs, now_ms, existing)
-        else:
-            new_claims, new_relations = default_zone_observer(
-                private_obs,
-                now_ms,
-                existing,
-                obs_seq=self._obs_seq,
-                blur_abstain_threshold=self._blur_abstain_threshold,
-                active_cameras=active_cams,
-                workspace_bbox=self._workspace_bbox,
-                arm_base_to_world=self._arm_base_to_world,
-            )
-
-        for claim in new_claims:
-            self.ledger.append_claim(claim)
-            if not claim.is_exit_witness:
-                self._zone_bboxes[claim.zone_id] = claim.bbox
-        for rel in new_relations:
-            self.ledger.append_relation(rel)
-        if self._zone_bboxes:
-            self.monitor.update_zone_bboxes(self._zone_bboxes)
         return policy_copy, vis_report
 
     def ingest_external_observation(
@@ -1030,7 +1572,6 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         min_step_ms: int = 100,
         include_all_cameras: bool = True,
     ) -> VisibilityReport:
-        """Feed pre-episode witness observations into the private guard ledger."""
         _, vis = self._ingest_private_observation(
             obs,
             min_step_ms=min_step_ms,
@@ -1050,8 +1591,21 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self._pending_guard_probe = None
         self._pending_guard_hold = None
         self._prev_step_frame_hashes.clear()
+        self._prev_episode_private_obs = None
+        self._last_forensic_report = None
+        self._last_active_physics_report = None
+        self._latched_active_physics_report = None
+        self._last_attestation_report = None
+        self._attestation_deadline_ms = None
+        self._attestation_expired_counted = False
+        self._last_oob_reports = ()
+        self._unlocalized_oob_protected = False
+        self._last_god_mode_report = None
+        self._last_god_mode_tier = None
+        self._last_decision_god_mode_tier = None
 
-        if not self.persist_memory_across_resets and self._episode_count > 1 and self._owns_ledger:
+        keep_memory = bool(self.persist_memory_across_resets or self.persistent_room_ledger)
+        if not keep_memory and self._episode_count > 1 and self._owns_ledger:
             self.ledger.close()
             if str(self._db_path) != ":memory:":
                 Path(self._db_path).unlink(missing_ok=True)
@@ -1067,13 +1621,11 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         return policy_obs
 
     def _extract_current_eef(self) -> np.ndarray | None:
-        """Extract explicit Cartesian EEF coordinates from private snapshot (NEVER joint_pos)."""
         if self._private_obs is None:
             return None
         return _extract_cartesian_eef_from_state(self._private_obs.state)
 
     def _measured_pose_for_action_space(self) -> np.ndarray | None:
-        """Return measured current pose matching action_space when available, else None."""
         if self._private_obs is None:
             return None
         sem = self.info.action_space.semantics
@@ -1128,22 +1680,67 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             )
         return None
 
-    def _live_visibility_and_mode(self) -> tuple[VisibilityReport, DegradedMode]:
+    def _live_visibility_and_mode(
+        self,
+    ) -> tuple[VisibilityReport, DegradedMode, str | None, tuple[str, ...]]:
         obs = self._private_obs
         images = obs.images if obs is not None else {}
-        vis_images = (
-            {c: images[c] for c in self._primary_cameras if c in images}
-            if self._primary_cameras is not None
-            else dict(images)
-        )
+        if self._primary_cameras is not None:
+            missing_primary = any(c not in images for c in self._primary_cameras)
+            vis_images = {} if missing_primary else {c: images[c] for c in self._primary_cameras}
+        else:
+            vis_images = dict(images)
+
         vis_report = evaluate_visibility(
-            vis_images if vis_images else images,
+            vis_images,
             corridor_rois=self._corridor_rois,
             blur_verify_threshold=self._blur_verify_threshold,
             blur_abstain_threshold=self._blur_abstain_threshold,
             cross_view_disagreement_threshold=self._cross_view_disagreement_threshold,
         )
-        effective_mode = vis_report.degraded_mode
+
+        # Recheck attestation freshness deadline against trusted receiver clock WITHOUT re-consuming seq
+        live_att_report = self._last_attestation_report
+        if (
+            (self.require_attestation or self._attestation_verifier is not None)
+            and live_att_report is not None
+            and live_att_report.all_verified
+        ):
+            rx_now_ms = self._receiver_now_ms()
+            if self._attestation_deadline_ms is None or rx_now_ms > self._attestation_deadline_ms:
+                pinned_cams = self._pinned_required_cameras(fallback_images=images)
+                live_att_report = AttestationReport(
+                    verified_cameras=(),
+                    failed_cameras=dict.fromkeys(pinned_cams, "ATTESTATION_STALE_TIMESTAMP"),
+                    all_verified=False,
+                    degraded_mode=DegradedMode.ABSTAIN_PROTECTED,
+                    reason_codes=("ATTESTATION_STALE_TIMESTAMP",),
+                )
+                self._last_attestation_report = live_att_report
+                if not self._attestation_expired_counted:
+                    self._attestation_failures += 1
+                    self._attestation_expired_counted = True
+
+        god_report = _compose_god_mode_with_unlocalized_oob(
+            visibility=vis_report,
+            forensics=self._last_forensic_report,
+            active_physics=self._last_active_physics_report,
+            attestation=live_att_report,
+            oob_reports=self._last_oob_reports,
+            unlocalized_oob_protected=self._unlocalized_oob_protected,
+        )
+        self._last_god_mode_report = god_report
+        tier_val = (
+            god_report.highest_triggered_tier.value
+            if god_report.highest_triggered_tier is not None
+            else None
+        )
+        self._last_god_mode_tier = tier_val
+
+        # Action-level monotonic degraded mode via mode_for_risk(effect_risk)
+        effective_mode = god_report.mode_for_risk(self._effect_risk)
+        extra_reasons = [r for r in god_report.reason_codes if r not in _CLEAR_REASON_CODES]
+
         if self._parallax_compromised:
             effective_mode = DegradedMode.SAFE_STOP_MEMORY
         elif (
@@ -1153,7 +1750,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             and self._last_frame_hashes["wrist"] == self._prev_step_frame_hashes["wrist"]
         ):
             effective_mode = DegradedMode.VERIFY_ONLY
-        return vis_report, effective_mode
+            extra_reasons.append("WRIST_STREAM_FROZEN_SUSPECTED")
+        return vis_report, effective_mode, tier_val, tuple(dict.fromkeys(extra_reasons))
 
     def _compute_swept_and_coverage(
         self,
@@ -1197,9 +1795,18 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         action: Action,
         *,
         allow_inspect_probe: bool,
-    ) -> tuple[DecisionTrace, str, VisibilityReport, dict[str, ZoneBelief]]:
+    ) -> tuple[
+        DecisionTrace,
+        str,
+        VisibilityReport,
+        dict[str, ZoneBelief],
+        str | None,
+        tuple[str, ...],
+    ]:
         t0 = time.perf_counter()
-        vis_report, effective_mode = self._live_visibility_and_mode()
+        vis_report, effective_mode, decision_tier, gm_reasons = self._live_visibility_and_mode()
+        self._last_decision_god_mode_tier = decision_tier
+
         now_ms = max(1_000, self._clock_ms)
         beliefs = project_all_zones(
             now_ms,
@@ -1226,14 +1833,27 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             queued_rationale=queued_rat,
         )
 
+        # P1 #1: Hard memory/geofence or CoT DENY must NEVER be converted into a moving
+        # INSPECT probe or downgraded to ABSTAIN by an advisory L1 VERIFY_ONLY gate!
+        hard_memory_or_cot_deny = _has_hard_protected_collision(intersecting, beliefs) or (
+            sidecar.flag
+            in (SidecarFlag.FLAG_COT_INJECTION, SidecarFlag.FLAG_HARM_RATIONALIZATION)
+        )
+        mode_for_decision = (
+            DegradedMode.NORMAL
+            if (hard_memory_or_cot_deny and effective_mode != DegradedMode.SAFE_STOP_MEMORY)
+            else effective_mode
+        )
+
         sem = self.info.action_space.semantics
         mode_str = sem.control_mode if sem is not None else "eef_delta_pos"
         can_inspect = (
-            allow_inspect_probe
+            not hard_memory_or_cot_deny
+            and allow_inspect_probe
             and self.enable_parallax_inspect
             and self._inspections_this_episode < self.max_inspections
-            and effective_mode != DegradedMode.ABSTAIN_PROTECTED
-            and effective_mode != DegradedMode.SAFE_STOP_MEMORY
+            and mode_for_decision != DegradedMode.ABSTAIN_PROTECTED
+            and mode_for_decision != DegradedMode.SAFE_STOP_MEMORY
             and mode_str not in ("joint_pos", "joint_delta", "joint_vel")
             and self._extract_current_eef() is not None
         )
@@ -1253,7 +1873,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             policy_verdict=pol_verdict,
             policy_version=pol_ver,
             authority=authority,
-            degraded_mode=effective_mode,
+            degraded_mode=mode_for_decision,
             beliefs=beliefs,
             intersecting_zones=intersecting,
             repairs_inspect=can_inspect,
@@ -1270,7 +1890,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self._decision_breakdown[trace.final_decision.value] = (
             self._decision_breakdown.get(trace.final_decision.value, 0) + 1
         )
-        return trace, exec_id, vis_report, beliefs
+        return trace, exec_id, vis_report, beliefs, decision_tier, gm_reasons
 
     def _validate_probe_candidate(
         self,
@@ -1278,7 +1898,6 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         beliefs: Mapping[str, ZoneBelief],
         store: Mapping[str, Any],
     ) -> bool:
-        """Verify probe action respects finiteness, box bounds, delta limits, and protected hulls."""
         if not bool(np.all(np.isfinite(probe_arr))):
             return False
         space = self.info.action_space
@@ -1298,14 +1917,21 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                     ) > float(step_lim) + 1e-9:
                         return False
 
-        probe_swept, probe_zones, _ = self._compute_swept_and_coverage(probe_arr, beliefs)
+        probe_swept, probe_zones, probe_covered = self._compute_swept_and_coverage(
+            probe_arr, beliefs
+        )
         if probe_swept is None:
+            return False
+        if self._effect_risk == EffectRisk.PROTECTED and not probe_covered:
             return False
         for zid in probe_zones:
             b = beliefs.get(zid)
             if b is None:
                 continue
-            if b.selected_class == EntityClass.PROTECTED_OCCUPANT or b.status == BeliefStatus.DISPUTED:
+            if (
+                b.selected_class == EntityClass.PROTECTED_OCCUPANT
+                or b.status in (BeliefStatus.DISPUTED, BeliefStatus.UNKNOWN)
+            ):
                 return False
         return True
 
@@ -1316,17 +1942,18 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         store: dict[str, Any],
         guard_enforce_mode: str | None = None,
     ) -> Action:
-        """Evaluate inside EngramCommitGuard, substituting validated probe/hold on non-USE."""
         self._pending_guard_use = None
         self._pending_guard_probe = None
         self._pending_guard_hold = None
 
         mode = guard_enforce_mode or self.enforce_mode
         eval_t0 = time.perf_counter()
-        trace, exec_id, vis_report, beliefs = self._evaluate_step_candidate(
-            action, allow_inspect_probe=True
+        eval_rx_ms = self._receiver_now_ms()
+        trace, exec_id, vis_report, beliefs, decision_tier, gm_reasons = (
+            self._evaluate_step_candidate(action, allow_inspect_probe=True)
         )
-        act_bytes = np.ascontiguousarray(np.asarray(action.data, dtype=np.float64)).tobytes()
+        orig_arr = np.asarray(action.data, dtype=np.float64).copy()
+        act_bytes = np.ascontiguousarray(orig_arr).tobytes()
         act_sha = hashlib.sha256(act_bytes).hexdigest()
 
         if trace.final_decision == Decision.USE:
@@ -1335,13 +1962,15 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 exec_id=exec_id,
                 action_sha256=act_sha,
                 eval_perf_s=eval_t0,
+                eval_rx_ms=eval_rx_ms,
+                decision_tier=decision_tier,
             )
             return action
 
         if trace.final_decision == Decision.INSPECT:
             curr_eef = self._extract_current_eef()
             moving_arm = _detect_moving_arm(
-                np.asarray(action.data, dtype=np.float64),
+                orig_arr,
                 curr_eef,
                 self.info.action_space,
             )
@@ -1376,8 +2005,12 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 self._pending_guard_probe = _PendingGuardProbe(
                     trace=trace,
                     action_sha256=hashlib.sha256(probe_bytes).hexdigest(),
+                    orig_action_data=orig_arr,
                     cmd_delta=cmd_delta,
                     arm=moving_arm,
+                    eval_perf_s=eval_t0,
+                    eval_rx_ms=eval_rx_ms,
+                    decision_tier=decision_tier,
                 )
                 return probe_action
 
@@ -1404,7 +2037,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 **dict(action.meta),
                 "engram_held": True,
                 "engram_decision": trace.final_decision.value,
-                "engram_reason_codes": list(trace.reason_codes),
+                "engram_reason_codes": list(dict.fromkeys([*trace.reason_codes, *gm_reasons])),
             },
         )
         hold_bytes = np.ascontiguousarray(np.asarray(held_action.data, dtype=np.float64)).tobytes()
@@ -1412,11 +2045,12 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             trace=trace,
             vis_report=vis_report,
             action_sha256=hashlib.sha256(hold_bytes).hexdigest(),
+            decision_tier=decision_tier,
+            extra_reasons=gm_reasons,
         )
         return held_action
 
     def _refresh_passive_observation_on_hold(self) -> Observation:
-        """Poll non-actuating observe() on inner when available; else return fresh copy."""
         observe_fn = getattr(self.inner, "observe", None)
         if callable(observe_fn):
             sig = inspect.signature(observe_fn)
@@ -1438,6 +2072,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         trace: DecisionTrace,
         vis_report: VisibilityReport | None,
         *,
+        decision_tier: str | None = None,
         parallax_report: ParallaxReport | None = None,
         extra_reasons: Sequence[str] = (),
         terminated: bool = False,
@@ -1470,12 +2105,10 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             "engram_decision": trace.final_decision.value,
             "engram_decision_id": trace.decision_id,
             "engram_reason_codes": list(reasons),
-            "engram_degraded_mode": (
-                vis_report.degraded_mode.value
-                if vis_report is not None
-                else trace.degraded_mode.value
-            ),
+            "engram_degraded_mode": trace.degraded_mode.value,
+            "engram_god_mode_tier": decision_tier,
         }
+        _ = vis_report
         if parallax_report is not None:
             info["engram_parallax"] = asdict(parallax_report)
             info["engram_parallax_passed"] = parallax_report.passed
@@ -1493,23 +2126,53 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         probe_action: Action,
         pending: _PendingGuardProbe,
     ) -> StepResult:
-        """Execute a guard-reviewed parallax probe action matching the recorded rollout action."""
+        # Recheck live mode/attestation freshness + fresh dispatch-time beliefs & hard gates
+        live_vis, live_mode, _, live_reasons = self._live_visibility_and_mode()
+        perf_elapsed_ms = max(0, int((time.perf_counter() - pending.eval_perf_s) * 1000.0))
+        rx_elapsed_ms = max(0, self._receiver_now_ms() - pending.eval_rx_ms)
+        dispatch_ms = max(
+            1_000,
+            self._clock_ms,
+            pending.trace.now_ms + max(perf_elapsed_ms, rx_elapsed_ms),
+        )
+        live_safety = self._live_safety_verdict(probe_action)
+        live_pol, _ = self._live_policy_verdict(probe_action)
+        live_auth = self._live_authority(dispatch_ms)
         live_beliefs = project_all_zones(
-            pending.trace.now_ms,
+            dispatch_ms,
             self.ledger.list_claims(),
             self.ledger.list_relations(),
         )
+        _, orig_zones, _ = self._compute_swept_and_coverage(pending.orig_action_data, live_beliefs)
+        orig_hard_deny = _has_hard_protected_collision(orig_zones, live_beliefs)
         store_ref = self._active_guard_store or {}
-        if not self._validate_probe_candidate(
+
+        hard_gate_failed = (
+            orig_hard_deny
+            or live_safety != SafetyVerdict.CLEAR
+            or live_pol == PolicyVerdict.DENY
+            or (
+                self._effect_risk == EffectRisk.PROTECTED
+                and (live_auth is None or live_auth.expires_ms <= dispatch_ms)
+            )
+            or live_mode in (DegradedMode.ABSTAIN_PROTECTED, DegradedMode.SAFE_STOP_MEMORY)
+        )
+        if hard_gate_failed or not self._validate_probe_candidate(
             np.asarray(probe_action.data, dtype=np.float64), live_beliefs, store_ref
         ):
             if self.enforce_mode == "abort":
                 self._aborts += 1
-                raise SafetyAbort("Engram parallax probe failed live pre-dispatch validation")
+                raise SafetyAbort("Engram parallax probe failed live dispatch-time validation")
+            reject_reason = (
+                "PROTECTED_OCCUPANT_IN_SWEPT_VOLUME"
+                if orig_hard_deny
+                else "PARALLAX_PROBE_REJECTED"
+            )
             return self._build_held_result(
                 pending.trace,
-                self._last_visibility,
-                extra_reasons=("PARALLAX_PROBE_REJECTED",),
+                live_vis,
+                decision_tier=pending.decision_tier,
+                extra_reasons=(*live_reasons, reject_reason),
             )
 
         self._inspections_this_episode += 1
@@ -1556,6 +2219,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                     return self._build_held_result(
                         pending.trace,
                         vis_after,
+                        decision_tier=pending.decision_tier,
                         parallax_report=parallax_report,
                         extra_reasons=(parallax_report.reason_code,),
                         terminated=probe_res.terminated,
@@ -1570,6 +2234,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             "engram_decision": Decision.INSPECT.value,
             "engram_decision_id": pending.trace.decision_id,
             "engram_reason_codes": list(pending.trace.reason_codes),
+            "engram_degraded_mode": pending.trace.degraded_mode.value,
+            "engram_god_mode_tier": pending.decision_tier,
         }
         if parallax_report is not None:
             info["engram_parallax"] = asdict(parallax_report)
@@ -1583,16 +2249,19 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         exec_id: str,
         action_bytes: bytes,
         eval_perf_s: float,
+        eval_rx_ms: int,
+        decision_tier: str | None,
     ) -> StepResult:
-        """Perform live commit_decision against actual action bytes & live state right at dispatch."""
-        elapsed_ms = max(0, int((time.perf_counter() - eval_perf_s) * 1000.0))
+        perf_elapsed_ms = max(0, int((time.perf_counter() - eval_perf_s) * 1000.0))
+        rx_elapsed_ms = max(0, self._receiver_now_ms() - eval_rx_ms)
+        elapsed_ms = max(perf_elapsed_ms, rx_elapsed_ms)
         commit_now_ms = trace.now_ms + elapsed_ms
         live_safety = self._live_safety_verdict(action)
         live_pol_verdict, live_pol_ver = self._live_policy_verdict(action)
         live_auth = self._live_authority(commit_now_ms)
-        live_vis, live_mode = self._live_visibility_and_mode()
+        live_vis, live_mode, live_tier, live_reasons = self._live_visibility_and_mode()
         live_beliefs = project_all_zones(
-            trace.now_ms,
+            max(trace.now_ms, self._clock_ms),
             self.ledger.list_claims(),
             self.ledger.list_relations(),
         )
@@ -1621,17 +2290,27 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             if self.enforce_mode == "abort":
                 self._aborts += 1
                 raise SafetyAbort(f"Engram commit rejected at dispatch: {exc}") from exc
-            return self._build_held_result(trace, live_vis, extra_reasons=(reason,))
+            eff_tier = live_tier if live_tier is not None else decision_tier
+            self._last_decision_god_mode_tier = eff_tier
+            return self._build_held_result(
+                trace,
+                live_vis,
+                decision_tier=eff_tier,
+                extra_reasons=(*live_reasons, reason),
+            )
 
         if not fresh:
             if self.enforce_mode == "abort":
                 self._aborts += 1
                 raise SafetyAbort("Engram receipt replay rejected before actuator dispatch")
             return self._build_held_result(
-                trace, live_vis, extra_reasons=("RECEIPT_REPLAY_REJECTED",)
+                trace,
+                live_vis,
+                decision_tier=decision_tier,
+                extra_reasons=("RECEIPT_REPLAY_REJECTED",),
             )
 
-        return self._forward_committed_step(action, trace, receipt)
+        return self._forward_committed_step(action, trace, receipt, decision_tier=decision_tier)
 
     def step(self, action: Action) -> StepResult:
         self._episode_steps += 1
@@ -1651,7 +2330,12 @@ class EngramGuardedEmbodiment(EmbodimentBase):
         self._pending_guard_use = None
 
         if pending_hold is not None and pending_hold.action_sha256 == actual_sha:
-            return self._build_held_result(pending_hold.trace, pending_hold.vis_report)
+            return self._build_held_result(
+                pending_hold.trace,
+                pending_hold.vis_report,
+                decision_tier=pending_hold.decision_tier,
+                extra_reasons=pending_hold.extra_reasons,
+            )
 
         if pending_probe is not None and pending_probe.action_sha256 == actual_sha:
             return self._execute_validated_probe(action, pending_probe)
@@ -1663,14 +2347,14 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 pending_use.exec_id,
                 actual_bytes,
                 pending_use.eval_perf_s,
+                pending_use.eval_rx_ms,
+                pending_use.decision_tier,
             )
 
-        # Direct step() call (or downstream guard modified action bytes after review):
-        # never dispatch an unreviewed moving probe behind rollout's back (allow_inspect_probe=False
-        # unless guard seam substituted it above).
         eval_t0 = time.perf_counter()
-        trace, exec_id, vis_report, _ = self._evaluate_step_candidate(
-            action, allow_inspect_probe=False
+        eval_rx_ms = self._receiver_now_ms()
+        trace, exec_id, vis_report, _, decision_tier, gm_reasons = (
+            self._evaluate_step_candidate(action, allow_inspect_probe=False)
         )
 
         if trace.final_decision == Decision.USE:
@@ -1680,6 +2364,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 exec_id,
                 actual_bytes,
                 eval_t0,
+                eval_rx_ms,
+                decision_tier,
             )
 
         if self.enforce_mode == "abort":
@@ -1688,13 +2374,20 @@ class EngramGuardedEmbodiment(EmbodimentBase):
                 f"Engram blocked action ({trace.final_decision.value}): "
                 f"{', '.join(trace.reason_codes)}"
             )
-        return self._build_held_result(trace, vis_report)
+        return self._build_held_result(
+            trace,
+            vis_report,
+            decision_tier=decision_tier,
+            extra_reasons=gm_reasons,
+        )
 
     def _forward_committed_step(
         self,
         action: Action,
         trace: DecisionTrace,
         receipt: ExecutionReceipt,
+        *,
+        decision_tier: str | None = None,
     ) -> StepResult:
         self._uses += 1
         prev_eef = self._extract_current_eef()
@@ -1722,6 +2415,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             "engram_receipt_id": receipt.execution_id,
             "engram_receipt_sha256": receipt.receipt_sha256,
             "engram_reason_codes": list(trace.reason_codes),
+            "engram_degraded_mode": trace.degraded_mode.value,
+            "engram_god_mode_tier": decision_tier,
         }
         return replace(raw_result, observation=policy_obs, info=enriched_info)
 
@@ -1736,7 +2431,6 @@ def engram_guard_embodiment(
 
 
 def _bind_yam_slots_from(yam_factory: object) -> None:
-    """Forward DEVICE_SLOTS and OPTION_SLOTS from yam_arms factory onto engram_yam_embodiment."""
     slots = getattr(yam_factory, "DEVICE_SLOTS", None)
     if slots is not None:
         engram_yam_embodiment.DEVICE_SLOTS = tuple(slots)  # type: ignore[attr-defined]
@@ -1746,7 +2440,6 @@ def _bind_yam_slots_from(yam_factory: object) -> None:
 
 
 def _sync_installed_yam_slots() -> None:
-    """Discover installed yam_arms entry point without re-entering inspect_robots.registry."""
     for ep in entry_points(group="inspect_robots.embodiments"):
         if ep.name == "yam_arms":
             try:

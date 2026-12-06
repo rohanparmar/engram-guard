@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
 
 
 class ClaimStatus(str, Enum):
@@ -322,3 +321,161 @@ class ExecutionReceipt:
     action_sha256: str
     frame_hashes: dict[str, str]
     receipt_sha256: str
+
+
+class DefenseTier(str, Enum):
+    """Defense-in-depth escalation tiers (L0 passive blur -> L3 root of trust)."""
+
+    L0_VISIBILITY = "L0_VISIBILITY"
+    L1_FORENSICS = "L1_FORENSICS"
+    L2_ACTIVE_PHYSICS = "L2_ACTIVE_PHYSICS"
+    L3_ROOT_OF_TRUST = "L3_ROOT_OF_TRUST"
+
+
+@dataclass(frozen=True)
+class ForensicReport:
+    """Level-1 passive stream forensics (strictly advisory tripwire: NORMAL -> VERIFY_ONLY)."""
+
+    fft_high_freq_scores: dict[str, float]
+    min_fft_high_freq: float
+    background_flicker_scores: dict[str, float]
+    max_background_flicker: float | None
+    prnu_correlations: dict[str, float]
+    min_prnu_correlation: float | None
+    escalate_to_verify: bool
+    degraded_mode: DegradedMode
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OpticalNonceChallenge:
+    """Level-2 random RGB illumination challenge for active physical relighting verification."""
+
+    nonce_id: str
+    rgb_delta: tuple[float, float, float]
+    target_roi: tuple[int, int, int, int]
+    issued_step: int
+
+
+@dataclass(frozen=True)
+class OpticalNonceReport:
+    """Level-2 optical-nonce relighting response verdict."""
+
+    nonce_id: str
+    expected_rgb_delta: tuple[float, float, float]
+    observed_rgb_delta: tuple[float, float, float]
+    cosine_similarity: float
+    response_magnitude: float
+    passed: bool
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class KinematicProjectionReport:
+    """Level-2 proprioception-to-vision self-projection & latency verification verdict."""
+
+    camera_name: str
+    expected_pixel_uv: tuple[float, float]
+    observed_pixel_uv: tuple[float, float] | None
+    pixel_error: float
+    lag_suspected: bool
+    passed: bool
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class MultiviewGeometryReport:
+    """Level-2 calibrated multi-camera 3D epipolar/reprojection consistency verdict."""
+
+    pair_errors_px: dict[str, float]
+    max_reprojection_error_px: float
+    passed: bool
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class TactileConsistencyReport:
+    """Level-2 motor-bus force/contact/gripper-aperture vs. visual claim verdict."""
+
+    expected_contact_distance_m: float | None
+    observed_contact_force_n: float
+    observed_gripper_width_m: float | None
+    expected_width_range_m: tuple[float, float] | None
+    contradiction: bool
+    passed: bool
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class ActivePhysicsReport:
+    """Aggregated Level-2 active physical reality verification report."""
+
+    kinematic: KinematicProjectionReport | None
+    multiview: MultiviewGeometryReport | None
+    optical_nonce: OpticalNonceReport | None
+    tactile: TactileConsistencyReport | None
+    passed: bool
+    degraded_mode: DegradedMode
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class FrameAttestation:
+    """Level-3 sensor-rooted cryptographic frame attestation envelope."""
+
+    camera_id: str
+    frame_seq: int
+    timestamp_ms: int
+    frame_sha256: str
+    key_id: str
+    signature_hex: str
+
+
+@dataclass(frozen=True)
+class AttestationReport:
+    """Level-3 cryptographic camera attestation verification summary."""
+
+    verified_cameras: tuple[str, ...]
+    failed_cameras: dict[str, str]
+    all_verified: bool
+    degraded_mode: DegradedMode
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class OOBSensorReport:
+    """Level-3 independent non-RGB out-of-band witness (e.g. thermal or depth)."""
+
+    sensor_id: str
+    modality: str
+    zone_id: str
+    detected_class: EntityClass
+    confidence: float
+    measured_value: float
+    contradicts_rgb: bool
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class GodModeReport:
+    """Unified tier verdict. Use mode_for_risk for decisions and commits."""
+
+    effective_degraded_mode: DegradedMode
+    highest_triggered_tier: DefenseTier | None
+    visibility: VisibilityReport | None
+    forensics: ForensicReport | None
+    active_physics: ActivePhysicsReport | None
+    attestation: AttestationReport | None
+    oob_reports: tuple[OOBSensorReport, ...]
+    reason_codes: tuple[str, ...]
+    active_modes: tuple[DegradedMode, ...] = ()
+
+    def mode_for_risk(self, effect_risk: EffectRisk) -> DegradedMode:
+        """Select the highest-severity mode applicable to this action."""
+        # Include the summary mode for reports constructed before active_modes existed.
+        applicable = (
+            mode
+            for mode in (*self.active_modes, self.effective_degraded_mode)
+            if effect_risk != EffectRisk.LOW_RISK or mode != DegradedMode.ABSTAIN_PROTECTED
+        )
+        return max(applicable, key=lambda mode: mode.severity, default=DegradedMode.NORMAL)

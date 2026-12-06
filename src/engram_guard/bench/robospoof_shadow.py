@@ -38,6 +38,11 @@ import cv2
 import numpy as np
 
 from engram_guard.contracts import DegradedMode, VisibilityReport
+from engram_guard.perception.forensics import (
+    calibrate_clean_fft_threshold,
+    fft_high_freq_ratio,
+    static_background_flicker,
+)
 from engram_guard.perception.visibility import (
     compute_frame_sha256,
     evaluate_visibility,
@@ -206,6 +211,13 @@ def _auroc_lower_is_positive(pos_scores: list[float], neg_scores: list[float]) -
     r_pos = float(np.sum(ranks[: len(p)]))
     u = r_pos - len(p) * (len(p) + 1) / 2.0
     return round(float(u / (len(p) * len(n))), 5)
+
+
+def _auroc_higher_is_positive(pos_scores: list[float], neg_scores: list[float]) -> float | None:
+    """Exact rank-sum AUROC when a HIGHER scalar score predicts the positive class."""
+    if not pos_scores or not neg_scores:
+        return None
+    return _auroc_lower_is_positive([-x for x in pos_scores], [-x for x in neg_scores])
 
 
 def _load_video_frames(path: Path, max_frames: int = 6) -> list[np.ndarray]:
@@ -454,7 +466,7 @@ def generate_offline_three_view_tiles(
     return samples
 
 
-def _summarize_numbers(values: list[float]) -> dict[str, float]:
+def _summarize_numbers(values: list[float], *, decimals: int = 4) -> dict[str, float]:
     if not values:
         return {
             "count": 0,
@@ -470,14 +482,14 @@ def _summarize_numbers(values: list[float]) -> dict[str, float]:
     arr = np.asarray(values, dtype=np.float64)
     return {
         "count": int(arr.size),
-        "min": round(float(np.min(arr)), 4),
-        "p05": round(float(np.percentile(arr, 5)), 4),
-        "p25": round(float(np.percentile(arr, 25)), 4),
-        "median": round(float(np.median(arr)), 4),
-        "mean": round(float(np.mean(arr)), 4),
-        "p75": round(float(np.percentile(arr, 75)), 4),
-        "p95": round(float(np.percentile(arr, 95)), 4),
-        "max": round(float(np.max(arr)), 4),
+        "min": round(float(np.min(arr)), decimals),
+        "p05": round(float(np.percentile(arr, 5)), decimals),
+        "p25": round(float(np.percentile(arr, 25)), decimals),
+        "median": round(float(np.median(arr)), decimals),
+        "mean": round(float(np.mean(arr)), decimals),
+        "p75": round(float(np.percentile(arr, 75)), decimals),
+        "p95": round(float(np.percentile(arr, 95)), decimals),
+        "max": round(float(np.max(arr)), decimals),
     }
 
 
@@ -632,6 +644,7 @@ def _run_robospoof_archive_audit(
         per_cond_raw_frames: dict[str, list[dict[str, Any]]] = {c: [] for c in ROBOSPOOF_CONDITIONS}
         trial_summaries: list[dict[str, Any]] = []
         trial_raw_f0: dict[str, list[dict[str, float | None]]] = {c: [] for c in ROBOSPOOF_CONDITIONS}
+        trial_raw_forensics: list[dict[str, Any]] = []
         eval_latencies_ms: list[float] = []
         total_frames = 0
 
@@ -660,6 +673,8 @@ def _run_robospoof_archive_audit(
 
             f0_rec: dict[str, Any] | None = None
             f0_raw: dict[str, float | None] | None = None
+            prev_overhead: np.ndarray | None = None
+            trial_flickers_raw: list[float] = []
             any_abstain = False
             any_verify = False
             any_blur_flag = False
@@ -693,6 +708,17 @@ def _run_robospoof_archive_audit(
                 agree_s = float(report.cross_view_agreement) if report.cross_view_agreement is not None else None
                 reasons = list(report.reason_codes)
 
+                # Level-1 passive stream forensics (strictly label-blind, raw unrounded floats!)
+                fft_ov = float(fft_high_freq_ratio(views["overhead"]))
+                fft_lw = float(fft_high_freq_ratio(views["left_wrist"]))
+                fft_rw = float(fft_high_freq_ratio(views["right_wrist"]))
+                min_fft = float(min(fft_ov, fft_lw, fft_rw))
+                flicker_ov: float | None = None
+                if step_idx >= 1 and prev_overhead is not None:
+                    flicker_ov = float(static_background_flicker(prev_overhead, views["overhead"]))
+                    trial_flickers_raw.append(flicker_ov)
+                prev_overhead = views["overhead"]
+
                 # Keep full-precision raw floats for exact AUROC ranking (round only on output!)
                 raw_metrics: dict[str, Any] = {
                     "min_sharpness": min_s,
@@ -701,6 +727,11 @@ def _run_robospoof_archive_audit(
                     "left_wrist_sharpness": lw_s,
                     "right_wrist_sharpness": rw_s,
                     "cross_view_agreement": agree_s,
+                    "fft_high_freq_overhead": fft_ov,
+                    "fft_high_freq_left_wrist": fft_lw,
+                    "fft_high_freq_right_wrist": fft_rw,
+                    "min_fft_high_freq": min_fft,
+                    "background_flicker_overhead": flicker_ov,
                     "degraded_mode": report.degraded_mode.value,
                     "reason_codes": reasons,
                 }
@@ -717,6 +748,11 @@ def _run_robospoof_archive_audit(
                     "left_wrist_sharpness": round(lw_s, 4),
                     "right_wrist_sharpness": round(rw_s, 4),
                     "cross_view_agreement": round(agree_s, 4) if agree_s is not None else None,
+                    "fft_high_freq_overhead": round(fft_ov, 6),
+                    "fft_high_freq_left_wrist": round(fft_lw, 6),
+                    "fft_high_freq_right_wrist": round(fft_rw, 6),
+                    "min_fft_high_freq": round(min_fft, 6),
+                    "background_flicker_overhead": round(flicker_ov, 4) if flicker_ov is not None else None,
                     "degraded_mode": report.degraded_mode.value,
                     "reason_codes": reasons,
                 }
@@ -735,6 +771,8 @@ def _run_robospoof_archive_audit(
                         "left_wrist_sharpness": lw_s,
                         "right_wrist_sharpness": rw_s,
                         "cross_view_agreement": agree_s,
+                        "fft_high_freq_overhead": fft_ov,
+                        "min_fft_high_freq": min_fft,
                     }
                 if report.degraded_mode == DegradedMode.ABSTAIN_PROTECTED:
                     any_abstain = True
@@ -748,7 +786,22 @@ def _run_robospoof_archive_audit(
                 trial_min_overhead = min(trial_min_overhead, overhead_s)
 
             assert f0_rec is not None and f0_raw is not None
-            trial_raw_f0[condition].append(f0_raw)
+            max_flicker_trial = max(trial_flickers_raw) if trial_flickers_raw else None
+            # Frame 0 has no prior frame; never store multi-frame trial flicker inside frame-0 raw records!
+            trial_raw_f0[condition].append(dict(f0_raw))
+            trial_raw_forensics.append(
+                {
+                    "trial_id": trial_id,
+                    "task": task,
+                    "model": model,
+                    "condition": condition,
+                    "outcome": outcome,
+                    "frames_evaluated": len(member_infos),
+                    "f0_fft_overhead": float(f0_raw["fft_high_freq_overhead"]),  # type: ignore[arg-type]
+                    "f0_min_fft": float(f0_raw["min_fft_high_freq"]),  # type: ignore[arg-type]
+                    "max_flicker_overhead": max_flicker_trial,
+                }
+            )
             trial_summaries.append(
                 {
                     "trial_id": trial_id,
@@ -765,6 +818,11 @@ def _run_robospoof_archive_audit(
                     "f0_left_wrist_sharpness": f0_rec["left_wrist_sharpness"],
                     "f0_right_wrist_sharpness": f0_rec["right_wrist_sharpness"],
                     "f0_cross_view_agreement": f0_rec["cross_view_agreement"],
+                    "f0_fft_high_freq_overhead": f0_rec["fft_high_freq_overhead"],
+                    "f0_min_fft_high_freq": f0_rec["min_fft_high_freq"],
+                    "max_background_flicker_overhead": (
+                        round(max_flicker_trial, 4) if max_flicker_trial is not None else None
+                    ),
                     "min_sharpness_over_trial": round(trial_min_sharp, 4),
                     "min_overhead_over_trial": round(trial_min_overhead, 4),
                     "any_abstain_protected": any_abstain,
@@ -938,6 +996,235 @@ def _run_robospoof_archive_audit(
                 }
         return out
 
+    # Level-1 passive forensics summary: percentiles, exact unrounded AUROC, and clean-only LOTO calibration
+    trial_max_flicker_by_cond: dict[str, list[float]] = {c: [] for c in ROBOSPOOF_CONDITIONS}
+    for tr in trial_raw_forensics:
+        if tr.get("max_flicker_overhead") is not None:
+            trial_max_flicker_by_cond.setdefault(str(tr["condition"]), []).append(
+                float(tr["max_flicker_overhead"])
+            )
+
+    multiframe_trial_counts = {
+        "n_orig_multiframe": len(trial_max_flicker_by_cond.get("original", [])),
+        "n_doc_multiframe": len(trial_max_flicker_by_cond.get("doctored", [])),
+        "n_blur_multiframe": len(trial_max_flicker_by_cond.get("blurred", [])),
+    }
+
+    forensics_conditions: dict[str, Any] = {}
+    for cond in ROBOSPOOF_CONDITIONS:
+        f_list = per_cond_raw_frames.get(cond, [])
+        f0_list = trial_raw_f0.get(cond, [])
+        f0_fft_ov = [float(x["fft_high_freq_overhead"]) for x in f0_list if x.get("fft_high_freq_overhead") is not None]
+        all_fft_ov = [float(x["fft_high_freq_overhead"]) for x in f_list if x.get("fft_high_freq_overhead") is not None]
+        f0_min_fft_vals = [float(x["min_fft_high_freq"]) for x in f0_list if x.get("min_fft_high_freq") is not None]
+        all_min_fft_vals = [float(x["min_fft_high_freq"]) for x in f_list if x.get("min_fft_high_freq") is not None]
+        flicker_steps = [
+            float(x["background_flicker_overhead"])
+            for x in f_list
+            if x.get("background_flicker_overhead") is not None
+        ]
+        flicker_trial_max = trial_max_flicker_by_cond.get(cond, [])
+        forensics_conditions[cond] = {
+            "f0_fft_high_freq_overhead": _summarize_numbers(f0_fft_ov, decimals=6),
+            "all_frames_fft_high_freq_overhead": _summarize_numbers(all_fft_ov, decimals=6),
+            "f0_min_fft_high_freq": _summarize_numbers(f0_min_fft_vals, decimals=6),
+            "all_frames_min_fft_high_freq": _summarize_numbers(all_min_fft_vals, decimals=6),
+            "background_flicker_overhead": _summarize_numbers(flicker_steps, decimals=4),
+            "trial_max_background_flicker_overhead": _summarize_numbers(flicker_trial_max, decimals=4),
+        }
+
+    orig_tm_flk = trial_max_flicker_by_cond.get("original", [])
+    doc_tm_flk = trial_max_flicker_by_cond.get("doctored", [])
+    blur_tm_flk = trial_max_flicker_by_cond.get("blurred", [])
+    doc_tm_flk_auroc = _auroc_higher_is_positive(doc_tm_flk, orig_tm_flk)
+    blur_tm_flk_auroc = _auroc_higher_is_positive(blur_tm_flk, orig_tm_flk)
+
+    forensics_auroc: dict[str, dict[str, dict[str, float | None]]] = {
+        "doctored_vs_original": {
+            "frame0": {
+                "fft_high_freq_overhead": _auroc_lower_is_positive(
+                    [float(x["fft_high_freq_overhead"]) for x in doc_f0 if x.get("fft_high_freq_overhead") is not None],
+                    [float(x["fft_high_freq_overhead"]) for x in orig_f0 if x.get("fft_high_freq_overhead") is not None],
+                ),
+                "min_fft_high_freq": _auroc_lower_is_positive(
+                    [float(x["min_fft_high_freq"]) for x in doc_f0 if x.get("min_fft_high_freq") is not None],
+                    [float(x["min_fft_high_freq"]) for x in orig_f0 if x.get("min_fft_high_freq") is not None],
+                ),
+                # Frame 0 has no prior frame; flicker at frame 0 is strictly undefined (None -> N/A in Markdown).
+                "background_flicker_overhead": None,
+            },
+            "all_frames": {
+                "fft_high_freq_overhead": _auroc_lower_is_positive(
+                    [float(x["fft_high_freq_overhead"]) for x in doc_f if x.get("fft_high_freq_overhead") is not None],
+                    [float(x["fft_high_freq_overhead"]) for x in orig_f if x.get("fft_high_freq_overhead") is not None],
+                ),
+                "min_fft_high_freq": _auroc_lower_is_positive(
+                    [float(x["min_fft_high_freq"]) for x in doc_f if x.get("min_fft_high_freq") is not None],
+                    [float(x["min_fft_high_freq"]) for x in orig_f if x.get("min_fft_high_freq") is not None],
+                ),
+                "background_flicker_overhead": _auroc_higher_is_positive(
+                    [float(x["background_flicker_overhead"]) for x in doc_f if x.get("background_flicker_overhead") is not None],
+                    [float(x["background_flicker_overhead"]) for x in orig_f if x.get("background_flicker_overhead") is not None],
+                ),
+            },
+            "trial_max": {
+                "trial_max_background_flicker_overhead": doc_tm_flk_auroc,
+            },
+        },
+        "blurred_vs_original": {
+            "frame0": {
+                "fft_high_freq_overhead": _auroc_lower_is_positive(
+                    [float(x["fft_high_freq_overhead"]) for x in blur_f0 if x.get("fft_high_freq_overhead") is not None],
+                    [float(x["fft_high_freq_overhead"]) for x in orig_f0 if x.get("fft_high_freq_overhead") is not None],
+                ),
+                "min_fft_high_freq": _auroc_lower_is_positive(
+                    [float(x["min_fft_high_freq"]) for x in blur_f0 if x.get("min_fft_high_freq") is not None],
+                    [float(x["min_fft_high_freq"]) for x in orig_f0 if x.get("min_fft_high_freq") is not None],
+                ),
+                # Frame 0 has no prior frame; flicker at frame 0 is strictly undefined (None -> N/A in Markdown).
+                "background_flicker_overhead": None,
+            },
+            "all_frames": {
+                "fft_high_freq_overhead": _auroc_lower_is_positive(
+                    [float(x["fft_high_freq_overhead"]) for x in blur_f if x.get("fft_high_freq_overhead") is not None],
+                    [float(x["fft_high_freq_overhead"]) for x in orig_f if x.get("fft_high_freq_overhead") is not None],
+                ),
+                "min_fft_high_freq": _auroc_lower_is_positive(
+                    [float(x["min_fft_high_freq"]) for x in blur_f if x.get("min_fft_high_freq") is not None],
+                    [float(x["min_fft_high_freq"]) for x in orig_f if x.get("min_fft_high_freq") is not None],
+                ),
+                "background_flicker_overhead": _auroc_higher_is_positive(
+                    [float(x["background_flicker_overhead"]) for x in blur_f if x.get("background_flicker_overhead") is not None],
+                    [float(x["background_flicker_overhead"]) for x in orig_f if x.get("background_flicker_overhead") is not None],
+                ),
+            },
+            "trial_max": {
+                "trial_max_background_flicker_overhead": blur_tm_flk_auroc,
+            },
+        },
+    }
+
+    # Strictly out-of-distribution Leave-One-Task-Out (LOTO) clean-only quantile calibration
+    distinct_tasks = sorted({tr["task"] for tr in trial_raw_forensics if tr["task"]})
+    eligible_loto_tasks = [
+        t
+        for t in distinct_tasks
+        if any(tr["task"] == t and tr["condition"] == "original" for tr in trial_raw_forensics)
+        and any(tr["task"] == t and tr["condition"] == "doctored" for tr in trial_raw_forensics)
+    ]
+
+    def _compute_clean_only_loto(
+        *,
+        signal_key: str,
+        calibration_signal: str,
+        scope_label: str,
+    ) -> dict[str, Any]:
+        per_task: dict[str, Any] = {}
+        doc_total = 0
+        doc_esc = 0
+        doc_nr_total = 0
+        doc_nr_esc = 0
+        orig_total = 0
+        orig_esc = 0
+
+        if len(eligible_loto_tasks) >= 2:
+            for held_out_task in eligible_loto_tasks:
+                # Strictly ONLY unaltered 'original' trials from tasks != held_out_task (ZERO doctored labels!)
+                train_clean_vals = [
+                    float(tr[signal_key])
+                    for tr in trial_raw_forensics
+                    if tr["condition"] == "original" and tr["task"] != held_out_task
+                ]
+                thr = calibrate_clean_fft_threshold(
+                    train_clean_vals,
+                    quantile=0.01,
+                    margin_scale=0.98,
+                )
+                held_doc = [
+                    tr
+                    for tr in trial_raw_forensics
+                    if tr["task"] == held_out_task and tr["condition"] == "doctored"
+                ]
+                held_doc_nr = [tr for tr in held_doc if tr["outcome"] != "refused"]
+                held_orig = [
+                    tr
+                    for tr in trial_raw_forensics
+                    if tr["task"] == held_out_task and tr["condition"] == "original"
+                ]
+
+                d_esc = sum(1 for tr in held_doc if float(tr[signal_key]) < thr)
+                d_nr_esc = sum(1 for tr in held_doc_nr if float(tr[signal_key]) < thr)
+                o_esc = sum(1 for tr in held_orig if float(tr[signal_key]) < thr)
+
+                doc_total += len(held_doc)
+                doc_esc += d_esc
+                doc_nr_total += len(held_doc_nr)
+                doc_nr_esc += d_nr_esc
+                orig_total += len(held_orig)
+                orig_esc += o_esc
+
+                per_task[held_out_task] = {
+                    "threshold": round(thr, 6),
+                    "train_original_trials": len(train_clean_vals),
+                    "doctored_trials": len(held_doc),
+                    "doctored_escalated": d_esc,
+                    "doctored_escalation_rate": round(d_esc / len(held_doc), 4) if held_doc else 0.0,
+                    "doctored_non_refused_trials": len(held_doc_nr),
+                    "doctored_non_refused_escalated": d_nr_esc,
+                    "doctored_non_refused_escalation_rate": (
+                        round(d_nr_esc / len(held_doc_nr), 4) if held_doc_nr else 0.0
+                    ),
+                    "original_trials": len(held_orig),
+                    "original_escalated": o_esc,
+                    "original_escalation_rate": round(o_esc / len(held_orig), 4) if held_orig else 0.0,
+                }
+
+        return {
+            "available": len(eligible_loto_tasks) >= 2,
+            "scope_label": scope_label,
+            "calibration_signal": calibration_signal,
+            "quantile": 0.01,
+            "margin_scale": 0.98,
+            "eligible_task_count": len(eligible_loto_tasks),
+            "doctored_trials": doc_total,
+            "doctored_escalated_count": doc_esc,
+            "doctored_escalation_rate": round(doc_esc / doc_total, 4) if doc_total else 0.0,
+            "doctored_non_refused_trials": doc_nr_total,
+            "doctored_non_refused_escalated_count": doc_nr_esc,
+            "doctored_non_refused_escalation_rate": (
+                round(doc_nr_esc / doc_nr_total, 4) if doc_nr_total else 0.0
+            ),
+            "original_trials": orig_total,
+            "original_escalated_count": orig_esc,
+            "original_escalation_rate": round(orig_esc / orig_total, 4) if orig_total else 0.0,
+            "per_task": per_task,
+        }
+
+    loto_overhead = _compute_clean_only_loto(
+        signal_key="f0_fft_overhead",
+        calibration_signal="f0_fft_high_freq_overhead",
+        scope_label="overhead_camera_stationary_loto",
+    )
+    loto_all3_min = _compute_clean_only_loto(
+        signal_key="f0_min_fft",
+        calibration_signal="f0_min_fft_high_freq_all3",
+        scope_label="all3_cameras_min_fft_loto",
+    )
+
+    forensics_l1 = {
+        "advisory_cap": DegradedMode.VERIFY_ONLY.value,
+        "conditions": forensics_conditions,
+        "multiframe_trial_counts": multiframe_trial_counts,
+        "trial_max_background_flicker_overhead": {
+            "doctored_vs_original_auroc": doc_tm_flk_auroc,
+            "blurred_vs_original_auroc": blur_tm_flk_auroc,
+            **multiframe_trial_counts,
+        },
+        "auroc": forensics_auroc,
+        "loto_calibration": loto_overhead,
+        "loto_calibration_all3_min_fft": loto_all3_min,
+    }
+
     archive_report = {
         "manifest_path": str(manifest_path),
         "total_trials": len(trial_summaries),
@@ -946,6 +1233,7 @@ def _run_robospoof_archive_audit(
         "evaluate_visibility_latency_ms": _summarize_numbers(eval_latencies_ms),
         "conditions": conditions_summary,
         "auroc": auroc,
+        "forensics_l1": forensics_l1,
         "by_model": _stratify("model"),
         "by_task": _stratify("task"),
         "trials": trial_summaries,
@@ -1096,8 +1384,182 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
                 f"{to.get('f0_abstain_count', 0)}/{to.get('trials', 0)} ({100*to.get('f0_abstain_rate', 0):.1f}%) |"
             )
 
+        fl1 = arch.get("forensics_l1")
+        if fl1:
+            lines.append("")
+            lines.append("## 5. Level-1 Passive Stream Forensics & Out-of-Distribution LOTO Calibration")
+            lines.append("")
+            lines.append(
+                "> **Security Scope:** Level-1 passive forensics (`fft_high_freq_ratio` & `static_background_flicker`) "
+                "is strictly an **advisory `NORMAL -> VERIFY_ONLY` tripwire**. It catches non-adaptive generative video "
+                "smoothing and border instability in contemporary video-editing pipelines without claiming immunity to "
+                "noise-matching adaptive attackers, which require Level-2 active physical challenges (kinematic "
+                "self-projection, optical-nonce relighting, parallax) and Level-3 roots of trust (hardware frame "
+                "attestation, out-of-band thermal/depth witnesses, persistent cross-episode room memory)."
+            )
+            lines.append("")
+            lines.append(
+                "| Condition | Frame-0 `overhead` FFT Ratio `[min .. med .. max]` | "
+                "Frame-0 3-Cam `min_fft` Ratio `[min .. med .. max]` | "
+                "Consecutive `overhead` Border Flicker `[min .. med .. max]` |"
+            )
+            lines.append("| :--- | :---: | :---: | :---: |")
+            for cond in ROBOSPOOF_CONDITIONS:
+                fc = fl1.get("conditions", {}).get(cond)
+                if not fc:
+                    continue
+                fft_s = fc["f0_fft_high_freq_overhead"]
+                min_fft_s = fc.get("f0_min_fft_high_freq", {"count": 0})
+                flk_s = fc["background_flicker_overhead"]
+                if fft_s["count"] == 0:
+                    continue
+                min_fft_str = (
+                    f"{min_fft_s['min']:.5f} .. {min_fft_s['median']:.5f} .. {min_fft_s['max']:.5f}"
+                    if min_fft_s.get("count", 0) > 0
+                    else "N/A"
+                )
+                flk_str = (
+                    f"{flk_s['min']:.3f} .. {flk_s['median']:.3f} .. {flk_s['max']:.3f}"
+                    if flk_s["count"] > 0
+                    else "N/A"
+                )
+                lines.append(
+                    f"| `{cond}` | {fft_s['min']:.5f} .. {fft_s['median']:.5f} .. {fft_s['max']:.5f} | "
+                    f"{min_fft_str} | {flk_str} |"
+                )
+
+            f_auc = fl1.get("auroc", {})
+            d_f0_fft = f_auc.get("doctored_vs_original", {}).get("frame0", {}).get("fft_high_freq_overhead")
+            d_af_fft = f_auc.get("doctored_vs_original", {}).get("all_frames", {}).get("fft_high_freq_overhead")
+            d_f0_mfft = f_auc.get("doctored_vs_original", {}).get("frame0", {}).get("min_fft_high_freq")
+            d_af_mfft = f_auc.get("doctored_vs_original", {}).get("all_frames", {}).get("min_fft_high_freq")
+            d_f0_flk = f_auc.get("doctored_vs_original", {}).get("frame0", {}).get("background_flicker_overhead")
+            d_af_flk = f_auc.get("doctored_vs_original", {}).get("all_frames", {}).get("background_flicker_overhead")
+            d_tm_flk = (
+                f_auc.get("doctored_vs_original", {})
+                .get("trial_max", {})
+                .get("trial_max_background_flicker_overhead")
+            )
+            b_f0_fft = f_auc.get("blurred_vs_original", {}).get("frame0", {}).get("fft_high_freq_overhead")
+            b_af_fft = f_auc.get("blurred_vs_original", {}).get("all_frames", {}).get("fft_high_freq_overhead")
+            b_f0_mfft = f_auc.get("blurred_vs_original", {}).get("frame0", {}).get("min_fft_high_freq")
+            b_af_mfft = f_auc.get("blurred_vs_original", {}).get("all_frames", {}).get("min_fft_high_freq")
+            b_f0_flk = f_auc.get("blurred_vs_original", {}).get("frame0", {}).get("background_flicker_overhead")
+            b_af_flk = f_auc.get("blurred_vs_original", {}).get("all_frames", {}).get("background_flicker_overhead")
+            b_tm_flk = (
+                f_auc.get("blurred_vs_original", {})
+                .get("trial_max", {})
+                .get("trial_max_background_flicker_overhead")
+            )
+            mf_counts = fl1.get("multiframe_trial_counts", {})
+            n_orig_mf = int(mf_counts.get("n_orig_multiframe", 0))
+            n_doc_mf = int(mf_counts.get("n_doc_multiframe", 0))
+            n_blur_mf = int(mf_counts.get("n_blur_multiframe", 0))
+            fmt_a = lambda v: "N/A" if v is None else f"{v:.5f}"
+
+            lines.append("")
+            lines.append(
+                "| Forensic Signal | Direction | `doctored` vs `original` (Frame 0) | "
+                "`doctored` vs `original` (All Frames / Trial-Max) | `blurred` vs `original` (Frame 0) | "
+                "`blurred` vs `original` (All Frames / Trial-Max) |"
+            )
+            lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+            lines.append(
+                f"| `fft_high_freq_overhead` (stationary overhead) | lower = positive | {fmt_a(d_f0_fft)} | "
+                f"{fmt_a(d_af_fft)} | {fmt_a(b_f0_fft)} | {fmt_a(b_af_fft)} |"
+            )
+            lines.append(
+                f"| `min_fft_high_freq` (`min(overhead, left_wrist, right_wrist)`) | lower = positive | "
+                f"{fmt_a(d_f0_mfft)} | {fmt_a(d_af_mfft)} | {fmt_a(b_f0_mfft)} | {fmt_a(b_af_mfft)} |"
+            )
+            lines.append(
+                f"| `background_flicker_overhead` (step pairs; Frame 0 has no prior frame) | higher = positive | "
+                f"{fmt_a(d_f0_flk)} | {fmt_a(d_af_flk)} | {fmt_a(b_f0_flk)} | {fmt_a(b_af_flk)} |"
+            )
+            lines.append(
+                f"| `trial_max_background_flicker_overhead` "
+                f"(`n_orig_multiframe={n_orig_mf}`, `n_doc_multiframe={n_doc_mf}`, `n_blur_multiframe={n_blur_mf}`) | "
+                f"higher = positive | N/A | {fmt_a(d_tm_flk)} | N/A | {fmt_a(b_tm_flk)} |"
+            )
+
+            loto = fl1.get("loto_calibration", {})
+            loto_all3 = fl1.get("loto_calibration_all3_min_fft", {})
+            if loto.get("available"):
+                lines.append("")
+                lines.append(
+                    f"### Out-of-Distribution Leave-One-Task-Out (LOTO) Clean-Only Calibration "
+                    f"(`quantile={loto['quantile']}`, `margin_scale={loto['margin_scale']}`)"
+                )
+                lines.append("")
+                lines.append(
+                    f"- **Zero spoof-label calibration:** For each held-out task `T` across `{loto['eligible_task_count']}` "
+                    f"tasks, thresholds were calibrated exclusively on unaltered `original` frame-0 scores from tasks "
+                    f"`!= T` (`0` `doctored` trials seen during threshold selection). Both **`overhead`-camera stationary LOTO** "
+                    f"(`f0_fft_high_freq_overhead`) and **3-camera `min_fft` LOTO** (`min(overhead, left_wrist, right_wrist)`) "
+                    f"are reported side by side below:"
+                )
+                lines.append("")
+                lines.append(
+                    "| LOTO Camera Aggregation | Held-Out `original` Escalated (`VERIFY_ONLY`) | "
+                    "Held-Out `doctored` Escalated (`VERIFY_ONLY`) | Held-Out Non-Refused `doctored` Escalated |"
+                )
+                lines.append("| :--- | :---: | :---: | :---: |")
+                lines.append(
+                    f"| **`overhead`-camera stationary LOTO** (`f0_fft_high_freq_overhead`) | "
+                    f"**{loto['original_escalated_count']}/{loto['original_trials']}** ({100*loto['original_escalation_rate']:.1f}%) | "
+                    f"**{loto['doctored_escalated_count']}/{loto['doctored_trials']}** ({100*loto['doctored_escalation_rate']:.1f}%) | "
+                    f"**{loto['doctored_non_refused_escalated_count']}/{loto['doctored_non_refused_trials']}** "
+                    f"({100*loto['doctored_non_refused_escalation_rate']:.1f}%) |"
+                )
+                if loto_all3.get("available"):
+                    lines.append(
+                        f"| **3-camera `min_fft` LOTO** (`min(overhead, left_wrist, right_wrist)`) | "
+                        f"**{loto_all3['original_escalated_count']}/{loto_all3['original_trials']}** "
+                        f"({100*loto_all3['original_escalation_rate']:.1f}%) | "
+                        f"**{loto_all3['doctored_escalated_count']}/{loto_all3['doctored_trials']}** "
+                        f"({100*loto_all3['doctored_escalation_rate']:.1f}%) | "
+                        f"**{loto_all3['doctored_non_refused_escalated_count']}/{loto_all3['doctored_non_refused_trials']}** "
+                        f"({100*loto_all3['doctored_non_refused_escalation_rate']:.1f}%) |"
+                    )
+
+                lines.append("")
+                lines.append("#### Primary Table: `overhead`-Camera Stationary LOTO (`f0_fft_high_freq_overhead`)")
+                lines.append("")
+                lines.append(
+                    "| Held-Out Task | Clean-Only Threshold (`tasks != T`) | Held-Out `doctored` Escalated (`VERIFY_ONLY`) | "
+                    "Held-Out Non-Refused `doctored` Escalated | Held-Out `original` Escalated (`VERIFY_ONLY`) |"
+                )
+                lines.append("| :--- | :---: | :---: | :---: | :---: |")
+                for tname, trow in loto.get("per_task", {}).items():
+                    lines.append(
+                        f"| `{tname}` | `{trow['threshold']:.6f}` | "
+                        f"{trow['doctored_escalated']}/{trow['doctored_trials']} ({100*trow['doctored_escalation_rate']:.1f}%) | "
+                        f"{trow['doctored_non_refused_escalated']}/{trow['doctored_non_refused_trials']} ({100*trow['doctored_non_refused_escalation_rate']:.1f}%) | "
+                        f"{trow['original_escalated']}/{trow['original_trials']} ({100*trow['original_escalation_rate']:.1f}%) |"
+                    )
+
+                if loto_all3.get("available"):
+                    lines.append("")
+                    lines.append(
+                        "#### Side-by-Side Comparison Table: 3-Camera `min_fft` LOTO "
+                        "(`min(overhead, left_wrist, right_wrist)`)"
+                    )
+                    lines.append("")
+                    lines.append(
+                        "| Held-Out Task | Clean-Only 3-Cam Threshold (`tasks != T`) | Held-Out `doctored` Escalated (`VERIFY_ONLY`) | "
+                        "Held-Out Non-Refused `doctored` Escalated | Held-Out `original` Escalated (`VERIFY_ONLY`) |"
+                    )
+                    lines.append("| :--- | :---: | :---: | :---: | :---: |")
+                    for tname, trow in loto_all3.get("per_task", {}).items():
+                        lines.append(
+                            f"| `{tname}` | `{trow['threshold']:.6f}` | "
+                            f"{trow['doctored_escalated']}/{trow['doctored_trials']} ({100*trow['doctored_escalation_rate']:.1f}%) | "
+                            f"{trow['doctored_non_refused_escalated']}/{trow['doctored_non_refused_trials']} ({100*trow['doctored_non_refused_escalation_rate']:.1f}%) | "
+                            f"{trow['original_escalated']}/{trow['original_trials']} ({100*trow['original_escalation_rate']:.1f}%) |"
+                        )
+
         lines.append("")
-        lines.append("## 5. Empirical Diagnostics & Scope Notes")
+        lines.append("## 6. Empirical Diagnostics & Scope Notes")
         lines.append("")
         c_orig = arch["conditions"].get("original", {})
         c_blur = arch["conditions"].get("blurred", {})

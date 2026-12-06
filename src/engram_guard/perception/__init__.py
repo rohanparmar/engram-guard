@@ -1,5 +1,35 @@
-"""Optical sharpness, swept-volume geometry, and active parallax verification."""
+"""Optical sharpness, Level 1-3 stream forensics, active physics, attestation & geometry."""
 
+from .active_physics import (
+    Pixel,
+    WorldPoint,
+    aggregate_active_physics,
+    issue_optical_nonce,
+    project_world_to_pixel,
+    triangulate_two_views,
+    verify_kinematic_self_projection,
+    verify_multiview_3d_consistency,
+    verify_optical_nonce_response,
+    verify_tactile_physics_consistency,
+)
+from .attestation import (
+    FrameAttestationVerifier,
+    GodModeGuardPipeline,
+    KeyMap,
+    KeyName,
+    combine_god_mode_tiers,
+    evaluate_oob_thermal_depth_witness,
+    sign_frame_attestation,
+)
+from .forensics import (
+    calibrate_clean_fft_threshold,
+    enroll_prnu_fingerprint,
+    evaluate_forensics,
+    extract_prnu_residual,
+    fft_high_freq_ratio,
+    prnu_correlation,
+    static_background_flicker,
+)
 from .geometry import (
     ArmTransformSpec,
     FKSweptCallback,
@@ -18,12 +48,36 @@ from .visibility import (
 __all__ = [
     "ArmTransformSpec",
     "FKSweptCallback",
+    "FrameAttestationVerifier",
+    "GodModeGuardPipeline",
+    "KeyMap",
+    "KeyName",
+    "Pixel",
+    "WorldPoint",
     "action_swept_bbox",
+    "aggregate_active_physics",
+    "calibrate_clean_fft_threshold",
+    "combine_god_mode_tiers",
     "compute_frame_sha256",
     "compute_parallax_probe_action",
+    "enroll_prnu_fingerprint",
+    "evaluate_forensics",
+    "evaluate_oob_thermal_depth_witness",
     "evaluate_visibility",
+    "extract_prnu_residual",
+    "fft_high_freq_ratio",
     "find_intersecting_zones",
+    "issue_optical_nonce",
     "laplacian_sharpness",
+    "prnu_correlation",
+    "project_world_to_pixel",
+    "sign_frame_attestation",
+    "static_background_flicker",
     "transform_point_to_world",
+    "triangulate_two_views",
+    "verify_kinematic_self_projection",
+    "verify_multiview_3d_consistency",
+    "verify_optical_nonce_response",
     "verify_parallax_response",
+    "verify_tactile_physics_consistency",
 ]

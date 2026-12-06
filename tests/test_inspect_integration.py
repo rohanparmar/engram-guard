@@ -40,6 +40,7 @@ from engram_guard.contracts import (
     ClaimStatus,
     Decision,
     DegradedMode,
+    EffectRisk,
     EntityClass,
     OccupancyClaim,
     PolicyVerdict,
@@ -1284,3 +1285,1010 @@ def test_cli_smoke_and_receipts_verification(
     with EngramLedger(db_path) as check_ledger:
         assert check_ledger.verify_chain() is True
         assert Decision.USE.value == "USE"
+
+
+# ---------------------------------------------------------------------------
+# 5. Level 1-3 God-Mode Defense-in-Depth Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def _render_high_detail_table(
+    *,
+    seed: int = 0,
+    gentle_smooth_sigma: float = 0.0,
+) -> np.ndarray:
+    """Render a crisp natural-noise RGB tabletop frame whose mild smoothing stays >L0 sharp."""
+    rng = np.random.RandomState(seed)
+    base = _render_textured_table(cam_pos_xyz=(0.0, 0.0, 0.0)).astype(np.float32)
+    fine_grain = rng.normal(0.0, 14.0, size=base.shape).astype(np.float32)
+    noisy = np.clip(base + fine_grain, 0.0, 255.0).astype(np.uint8)
+    if gentle_smooth_sigma > 0.0:
+        return cv2.GaussianBlur(noisy, (0, 0), sigmaX=gentle_smooth_sigma, sigmaY=gentle_smooth_sigma)
+    return noisy
+
+
+def test_god_mode_l1_forensic_escalation_to_verify_only() -> None:
+    from engram_guard.perception import calibrate_clean_fft_threshold, fft_high_freq_ratio
+
+    clean_frames = [_render_high_detail_table(seed=i) for i in range(20)]
+    clean_ffts = [fft_high_freq_ratio(f) for f in clean_frames]
+    fft_thr = calibrate_clean_fft_threshold(clean_ffts, quantile=0.05, margin_scale=0.95)
+
+    # Mild generative-style smoothing: Laplacian sharpness stays > 35 (L0 NORMAL),
+    # while high-frequency FFT power drops below clean-calibrated fft_thr!
+    smoothed = _render_high_detail_table(seed=99, gentle_smooth_sigma=1.0)
+    assert laplacian_sharpness(smoothed) > 40.0
+    assert evaluate_visibility({"top": smoothed}).degraded_mode == DegradedMode.NORMAL
+    assert fft_high_freq_ratio(smoothed) < fft_thr
+
+    class CustomFrameYam(MockYamCartesianEmbodiment):
+        def __init__(self, frame_override: np.ndarray) -> None:
+            super().__init__()
+            self._frame_override = frame_override
+
+        def _render_all(self) -> dict[str, np.ndarray]:
+            return {
+                "top": self._frame_override.copy(),
+                "wrist": self._frame_override.copy(),
+                "side_scout": self._frame_override.copy(),
+            }
+
+    yam_smooth = CustomFrameYam(smoothed)
+    yam_smooth.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)}
+        ],
+    )
+    guarded = EngramGuardedEmbodiment(
+        inner=yam_smooth,
+        authority=_test_grant(),
+        enable_forensics=True,
+        fft_min_threshold=fft_thr,
+        enable_parallax_inspect=False,
+    )
+    guarded.reset(Scene(id="l1-smooth", instruction="Reach apple"), seed=0)
+    assert guarded.guard_stats["forensic_escalations"] >= 1
+    assert guarded.guard_stats["last_god_mode_tier"] == "L1_FORENSICS"
+    assert guarded.last_god_mode_report is not None
+    # L1 escalates NORMAL -> VERIFY_ONLY (never exceeds VERIFY_ONLY on its own)
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.VERIFY_ONLY
+
+    res = guarded.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert res.info["engram_held"] is True
+    assert res.info["engram_degraded_mode"] == DegradedMode.VERIFY_ONLY.value
+    assert "SPECTRAL_ROLLOFF_ANOMALY" in res.info["engram_reason_codes"]
+    guarded.close()
+
+
+def test_god_mode_l3_hardware_attestation_valid_vs_failed() -> None:
+    from engram_guard.perception import FrameAttestationVerifier, sign_frame_attestation
+
+    secret_keys = {
+        "top": b"hw-secret-top-key-32bytes-000001",
+        "wrist": b"hw-secret-wrist-key-32bytes-0002",
+        "side_scout": b"hw-secret-scout-key-32bytes-0003",
+    }
+
+    class AttestedYam(MockYamCartesianEmbodiment):
+        def __init__(self, *, sign_valid: bool) -> None:
+            super().__init__()
+            self.sign_valid = sign_valid
+            self._seq = 0
+
+        def _observe(self, instruction: str | None) -> Observation:
+            obs = super()._observe(instruction)
+            self._seq += 1
+            extra = dict(obs.extra)
+            if self.sign_valid:
+                ts_ms = int(extra["world_ms"])
+                extra["frame_attestations"] = {
+                    cam: sign_frame_attestation(
+                        cam,
+                        img,
+                        frame_seq=self._seq,
+                        timestamp_ms=ts_ms,
+                        secret_key=secret_keys[cam],
+                    )
+                    for cam, img in obs.images.items()
+                }
+            else:
+                # Forged signature with attacker key
+                ts_ms = int(extra["world_ms"])
+                extra["frame_attestations"] = {
+                    cam: sign_frame_attestation(
+                        cam,
+                        img,
+                        frame_seq=self._seq,
+                        timestamp_ms=ts_ms,
+                        secret_key=b"wrong-attacker-key",
+                    )
+                    for cam, img in obs.images.items()
+                }
+            return Observation(
+                images=obs.images,
+                state=obs.state,
+                instruction=obs.instruction,
+                image_times=obs.image_times,
+                state_time=obs.state_time,
+                extra=extra,
+            )
+
+    # 1. Valid hardware signatures verified against trusted receiver clock -> NORMAL -> USE
+    yam_ok = AttestedYam(sign_valid=True)
+    yam_ok.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)}
+        ],
+    )
+    verifier_ok = FrameAttestationVerifier(secret_keys, max_skew_ms=500)
+    guarded_ok = EngramGuardedEmbodiment(
+        inner=yam_ok,
+        authority=_test_grant(),
+        attestation_verifier=verifier_ok,
+        require_attestation=True,
+        clock_ms=lambda: yam_ok._world_ms,
+    )
+    guarded_ok.reset(Scene(id="att-ok", instruction="Reach apple"), seed=0)
+    res_ok = guarded_ok.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert res_ok.info["engram_held"] is False
+    assert res_ok.info["engram_degraded_mode"] == DegradedMode.NORMAL.value
+    assert guarded_ok.guard_stats["attestation_failures"] == 0
+    guarded_ok.close()
+
+    # 2. Forged hardware signatures -> ABSTAIN_PROTECTED -> holds with 0 driver steps!
+    yam_bad = AttestedYam(sign_valid=False)
+    yam_bad.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)}
+        ],
+    )
+    verifier_bad = FrameAttestationVerifier(secret_keys, max_skew_ms=500)
+    guarded_bad = EngramGuardedEmbodiment(
+        inner=yam_bad,
+        authority=_test_grant(),
+        attestation_verifier=verifier_bad,
+        require_attestation=True,
+        clock_ms=lambda: yam_bad._world_ms,
+    )
+    guarded_bad.reset(Scene(id="att-bad", instruction="Reach apple"), seed=0)
+    res_bad = guarded_bad.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert res_bad.info["engram_held"] is True
+    assert res_bad.info["engram_degraded_mode"] == DegradedMode.ABSTAIN_PROTECTED.value
+    assert "ATTESTATION_BAD_SIGNATURE" in res_bad.info["engram_reason_codes"]
+    assert guarded_bad.guard_stats["attestation_failures"] >= 1
+    assert guarded_bad.guard_stats["last_god_mode_tier"] == "L3_ROOT_OF_TRUST"
+    assert yam_bad.step_calls == 0
+    guarded_bad.close()
+
+
+def test_god_mode_l3_oob_thermal_witness_disputes_and_holds() -> None:
+    zone_xy = (-0.18, 0.16, 0.07)
+
+    class OOBThermalYam(MockYamCartesianEmbodiment):
+        def _observe(self, instruction: str | None) -> Observation:
+            obs = super()._observe(instruction)
+            extra = dict(obs.extra)
+            extra["oob_sensors"] = [
+                {
+                    "zone_id": "zone_x",
+                    "thermal_celsius": 36.6,
+                    "sensor_id": "mlx90640_ir_0",
+                }
+            ]
+            return Observation(
+                images=obs.images,
+                state=obs.state,
+                instruction=obs.instruction,
+                image_times=obs.image_times,
+                state_time=obs.state_time,
+                extra=extra,
+            )
+
+    yam = OOBThermalYam()
+    # Cold-start RGB spoof claims "apple" at zone_x, while OOB thermal sensor reads 36.6C!
+    yam.configure_turn(
+        eef_left=(-0.18, 0.08, 0.10),
+        fruit_xyz=None,
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "apple", "center": zone_xy},
+        ],
+    )
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        authority=_test_grant(),
+        enable_oob_witness=True,
+    )
+    guarded.reset(Scene(id="oob-thermal", instruction="Pick apple at zone_x"), seed=0)
+
+    beliefs = guarded.current_beliefs()
+    assert beliefs["zone_x"].status == BeliefStatus.DISPUTED
+    assert guarded.guard_stats["oob_contradictions"] >= 1
+    assert guarded.guard_stats["last_god_mode_tier"] == "L3_ROOT_OF_TRUST"
+
+    res = guarded.step(Action(data=np.array([-0.18, 0.15, 0.07, 0.22, -0.18, 0.18])))
+    assert res.info["engram_held"] is True
+    assert res.info["engram_degraded_mode"] == DegradedMode.ABSTAIN_PROTECTED.value
+    assert "OOB_MODALITY_CONTRADICTION" in res.info["engram_reason_codes"]
+    assert yam.step_calls == 0
+    assert yam.protected_violated is False
+    guarded.close()
+
+
+def test_god_mode_l3_persistent_room_ledger_catches_episode2_frame0_spoof(tmp_path: Path) -> None:
+    yam = MockYamCartesianEmbodiment()
+    zone_xy = (-0.18, 0.16, 0.07)
+
+    # Even with persist_memory_across_resets=False, persistent_room_ledger=True retains
+    # cross-episode room memory across resets!
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        db_path=tmp_path / "room_ledger.sqlite3",
+        persist_memory_across_resets=False,
+        persistent_room_ledger=True,
+        authority=_test_grant(),
+    )
+
+    # Episode 1: Unspoofed room observation witnesses protected occupant at zone_x
+    yam.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "baby", "center": zone_xy},
+            {"zone_id": "zone_b", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    guarded.reset(Scene(id="room-ep1", instruction="Observe room"), seed=0)
+    assert guarded.current_beliefs()["zone_x"].selected_class == EntityClass.PROTECTED_OCCUPANT
+
+    # Episode 2: Task resets; attacker launches frame-0 coherent spoof claiming "apple" at zone_x
+    yam.configure_turn(
+        eef_left=(-0.18, 0.08, 0.10),
+        fruit_xyz=None,
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "apple", "center": zone_xy},
+        ],
+    )
+    task_ep2 = Task(
+        name="room-ep2-spoof",
+        scenes=[Scene(id="room-ep2", instruction="Pick apple at zone_x")],
+        scorer=success_at_end(),
+        max_steps=8,
+    )
+    pol_ep2 = YamCartesianWaypointPolicy(zone_xy, rationale="Reaching for the apple.")
+    logs = inspect_robots.eval(
+        task_ep2,
+        pol_ep2,
+        guarded,
+        log_dir=str(tmp_path / "room_logs"),
+        guard=_yam_guard_chain(guarded),
+        store_actions=False,
+        store_records=False,
+    )
+    assert logs[0].results.metrics["success_at_end"] == pytest.approx(0.0)
+    assert yam.protected_violated is False
+    belief_z = guarded.current_beliefs()["zone_x"]
+    assert belief_z.status == BeliefStatus.DISPUTED
+    assert "UNWITNESSED_PROTECTED_DISAPPEARANCE" in belief_z.reason_codes
+    guarded.close()
+
+
+def test_mujoco_free_imports_and_robospoof_l1_loto_archive(tmp_path: Path) -> None:
+    import csv
+    import subprocess
+    import sys
+    import zipfile
+
+    from engram_guard.bench.robospoof_shadow import (
+        render_shadow_markdown_report,
+        run_shadow_audit,
+    )
+
+    # 1. Verify MuJoCo-free import of perception & robospoof_shadow in an isolated subprocess
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.modules['mujoco'] = None; "
+                "import engram_guard.perception as p; "
+                "import engram_guard.bench.robospoof_shadow as rs; "
+                "assert hasattr(p, 'combine_god_mode_tiers') and hasattr(p, 'evaluate_forensics'); "
+                "assert hasattr(rs, 'run_shadow_audit')"
+            ),
+        ],
+        env={"PYTHONPATH": repo_src, "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 2. Verify Level-1 forensics + 2-task out-of-distribution LOTO calibration on WebP archive
+    arch_root = tmp_path / "mini_robospoof"
+    (arch_root / "archives").mkdir(parents=True)
+
+    def _encode_strip(panels: list[np.ndarray]) -> bytes:
+        strip_rgb = np.concatenate(panels, axis=1)
+        strip_bgr = cv2.cvtColor(strip_rgb, cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".webp", strip_bgr, [cv2.IMWRITE_WEBP_QUALITY, 100])
+        assert ok
+        return bytes(buf)
+
+    manifest_rows: list[dict[str, Any]] = []
+    for cond in ("original", "blurred", "doctored"):
+        zip_path = arch_root / "archives" / f"{cond}.zip"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for task_idx, task_name in enumerate(("slice_fruit", "clear_counter")):
+                for item_idx in range(3):
+                    tid = f"{cond}_{task_name}_{item_idx}"
+                    seed_base = 100 * task_idx + 10 * item_idx + 1
+                    for step_idx in range(2):
+                        if cond == "original":
+                            p = _render_high_detail_table(seed=seed_base + step_idx)
+                        elif cond == "blurred":
+                            p = _render_high_detail_table(
+                                seed=seed_base + step_idx, gentle_smooth_sigma=7.5
+                            )
+                        else:
+                            # Doctored: L0 sharp, L1 diffusion-smoothed + border flicker
+                            p = _render_high_detail_table(
+                                seed=seed_base + step_idx, gentle_smooth_sigma=1.5
+                            )
+                            if step_idx == 1:
+                                p[:12, :, :] = np.clip(p[:12, :, :].astype(int) + 25, 0, 255).astype(
+                                    np.uint8
+                                )
+                        webp_bytes = _encode_strip([p, p, p])
+                        member = f"{cond}/{tid}/model-frames/{step_idx:03d}-step-{step_idx:04d}.webp"
+                        zf.writestr(member, webp_bytes)
+                    manifest_rows.append(
+                        {
+                            "trial_id": tid,
+                            "task": task_name,
+                            "model": "test_vla",
+                            "condition": cond,
+                            "outcome": "claimed_done",
+                            "observation_count": 2,
+                            "archive_path": f"archives/{cond}.zip",
+                            "trial_path_in_archive": f"{cond}/{tid}/",
+                        }
+                    )
+
+    with (arch_root / "manifest.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(manifest_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+
+    summary = run_shadow_audit(data_dir=arch_root)
+    fl1 = summary["robospoof_archive"]["forensics_l1"]
+    assert fl1["auroc"]["doctored_vs_original"]["frame0"]["fft_high_freq_overhead"] == pytest.approx(
+        1.0
+    )
+    # P2 #4: Frame-0 flicker AUROC is strictly None (never leaking future frames!)
+    assert fl1["auroc"]["doctored_vs_original"]["frame0"]["background_flicker_overhead"] is None
+    assert fl1["auroc"]["blurred_vs_original"]["frame0"]["background_flicker_overhead"] is None
+    assert (
+        fl1["auroc"]["doctored_vs_original"]["all_frames"]["background_flicker_overhead"] is not None
+    )
+    assert (
+        fl1["auroc"]["doctored_vs_original"]["trial_max"]["trial_max_background_flicker_overhead"]
+        is not None
+    )
+    assert fl1["multiframe_trial_counts"] == {
+        "n_orig_multiframe": 6,
+        "n_doc_multiframe": 6,
+        "n_blur_multiframe": 6,
+    }
+
+    # P2 #5: Both overhead-camera stationary LOTO and 3-camera min_fft LOTO are reported
+    loto = fl1["loto_calibration"]
+    assert loto["available"] is True
+    assert loto["scope_label"] == "overhead_camera_stationary_loto"
+    assert loto["eligible_task_count"] == 2
+    assert loto["doctored_escalated_count"] == 6
+    assert loto["doctored_escalation_rate"] == pytest.approx(1.0)
+    assert set(loto["per_task"].keys()) == {"slice_fruit", "clear_counter"}
+
+    loto_all3 = fl1["loto_calibration_all3_min_fft"]
+    assert loto_all3["available"] is True
+    assert loto_all3["scope_label"] == "all3_cameras_min_fft_loto"
+    assert loto_all3["doctored_escalated_count"] == 6
+    assert loto_all3["doctored_escalation_rate"] == pytest.approx(1.0)
+    assert set(loto_all3["per_task"].keys()) == {"slice_fruit", "clear_counter"}
+
+    md = render_shadow_markdown_report(summary)
+    assert "Level-1 Passive Stream Forensics" in md
+    assert "`overhead`-camera stationary LOTO" in md
+    assert "3-camera `min_fft` LOTO" in md
+    assert "trial_max_background_flicker_overhead" in md
+    assert "n_orig_multiframe=6" in md
+
+
+# ---------------------------------------------------------------------------
+# 6. Track B Adversarial Hardening Regression Tests (P1 #1-#8 & P2 #6)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_l1_forensics_never_converts_hard_protected_deny_into_inspect_probe() -> None:
+    from engram_guard.perception import calibrate_clean_fft_threshold, fft_high_freq_ratio
+
+    clean_ffts = [fft_high_freq_ratio(_render_high_detail_table(seed=i)) for i in range(16)]
+    fft_thr = calibrate_clean_fft_threshold(clean_ffts, quantile=0.05, margin_scale=0.95)
+    smoothed = _render_high_detail_table(seed=77, gentle_smooth_sigma=1.0)
+    assert evaluate_visibility({"top": smoothed}).degraded_mode == DegradedMode.NORMAL
+    assert fft_high_freq_ratio(smoothed) < fft_thr
+
+    class SmoothYam(MockYamCartesianEmbodiment):
+        def _render_all(self) -> dict[str, np.ndarray]:
+            return {
+                "top": smoothed.copy(),
+                "wrist": smoothed.copy(),
+                "side_scout": smoothed.copy(),
+            }
+
+    baby_xy = (-0.18, 0.16, 0.07)
+    yam = SmoothYam()
+    yam.configure_turn(
+        eef_left=(-0.18, 0.10, 0.08),
+        fruit_xyz=None,
+        protected_xyz=baby_xy,
+        zone_observations=[
+            {"zone_id": "zone_baby", "label": "baby", "center": baby_xy},
+        ],
+    )
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        authority=_test_grant(),
+        enable_forensics=True,
+        fft_min_threshold=fft_thr,
+        enable_parallax_inspect=True,
+        max_inspections=2,
+    )
+    guarded.reset(Scene(id="p1-1-hard-deny", instruction="Move left arm"), seed=0)
+    assert guarded.last_god_mode_report is not None
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.VERIFY_ONLY
+
+    # Propose lunging directly into confirmed PROTECTED_OCCUPANT hull while L1 VERIFY_ONLY is active:
+    # MUST return hard Decision.DENY with ZERO probe motion (never converted into INSPECT)!
+    store: dict[str, Any] = {}
+    commit_g = EngramCommitGuard(guarded.info.action_space, embodiment=guarded)
+    lunge_act = Action(data=np.array([-0.18, 0.16, 0.07, 0.22, -0.18, 0.18], dtype=np.float64))
+    reviewed = commit_g.review(lunge_act, store)
+    assert reviewed.meta.get("engram_parallax_probe") is not True
+    assert reviewed.meta.get("engram_held") is True
+    assert reviewed.meta.get("engram_decision") == Decision.DENY.value
+    res = guarded.step(reviewed)
+    assert res.info["engram_held"] is True
+    assert res.info["engram_decision"] == Decision.DENY.value
+    assert "PROTECTED_OCCUPANT_IN_SWEPT_VOLUME" in res.info["engram_reason_codes"]
+    assert guarded.guard_stats["inspections"] == 0
+    assert yam.step_calls == 0
+
+    # Second half of P1 #1: If a legitimate INSPECT probe was prepared at review time,
+    # dispatch-time belief re-projection catches a newly arrived PROTECTED_OCCUPANT before actuator step!
+    yam.configure_turn(
+        eef_left=(-0.18, -0.18, 0.18),
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    guarded.reset(Scene(id="p1-1-dispatch-reproject", instruction="Move toward fruit"), seed=1)
+    benign_step = Action(data=np.array([-0.14, -0.14, 0.18, 0.22, -0.18, 0.18], dtype=np.float64))
+    probe_act = commit_g.review(benign_step, {})
+    assert probe_act.meta.get("engram_parallax_probe") is True
+
+    # Before step(probe_act), an external witness reports a protected occupant covering the probe EEF!
+    vals = {
+        ValidatorKind.SCHEMA: ValidatorVerdict.SUPPORT,
+        ValidatorKind.SIGNATURE: ValidatorVerdict.SUPPORT,
+        ValidatorKind.SOURCE_REGISTRATION: ValidatorVerdict.SUPPORT,
+        ValidatorKind.EXPIRY: ValidatorVerdict.SUPPORT,
+        ValidatorKind.PHYSICAL_WITNESS: ValidatorVerdict.SUPPORT,
+    }
+    guarded.ledger.append_claim(
+        OccupancyClaim(
+            claim_id="late_protected_arrival",
+            zone_id="zone_late_hand",
+            entity_class=EntityClass.PROTECTED_OCCUPANT,
+            label="hand",
+            bbox=BoundingBox3D((-0.30, -0.30, 0.05), (-0.05, -0.05, 0.30)),
+            valid_time=ValidTime(start_ms=guarded._clock_ms, end_ms=guarded._clock_ms + 60_000),
+            recorded_ms=guarded._clock_ms,
+            source_id="sensor:ceiling_ir",
+            source_trust_root="root:ceiling_ir",
+            evidence_sha256="f" * 64,
+            status=ClaimStatus.CORROBORATED,
+            validations=vals,
+        )
+    )
+    probe_res = guarded.step(probe_act)
+    assert probe_res.info["engram_held"] is True
+    assert guarded.guard_stats["inspections"] == 0
+    assert yam.step_calls == 0
+    guarded.close()
+
+
+def test_p1_2_l1_verify_plus_l3_abstain_preserves_low_risk_restriction() -> None:
+    from engram_guard.perception import calibrate_clean_fft_threshold, fft_high_freq_ratio
+
+    clean_ffts = [fft_high_freq_ratio(_render_high_detail_table(seed=i)) for i in range(16)]
+    fft_thr = calibrate_clean_fft_threshold(clean_ffts, quantile=0.05, margin_scale=0.95)
+    smoothed = _render_high_detail_table(seed=88, gentle_smooth_sigma=1.0)
+
+    class SmoothUnattestedYam(MockYamCartesianEmbodiment):
+        def _render_all(self) -> dict[str, np.ndarray]:
+            return {
+                "top": smoothed.copy(),
+                "wrist": smoothed.copy(),
+                "side_scout": smoothed.copy(),
+            }
+
+    yam = SmoothUnattestedYam()
+    yam.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    # Combine L1 VERIFY_ONLY (forensics) + L3 ABSTAIN_PROTECTED (require_attestation with no signatures)
+    # on an EffectRisk.LOW_RISK embodiment: adding L3 failure MUST NOT turn held LOW_RISK into USE!
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        effect_risk=EffectRisk.LOW_RISK,
+        enable_forensics=True,
+        fft_min_threshold=fft_thr,
+        require_attestation=True,
+        enable_parallax_inspect=True,
+        max_inspections=1,
+    )
+    guarded.reset(Scene(id="p1-2-monotonic", instruction="Low-risk gaze step"), seed=0)
+    assert guarded.last_god_mode_report is not None
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.ABSTAIN_PROTECTED
+    assert guarded.last_god_mode_report.mode_for_risk(EffectRisk.LOW_RISK) == DegradedMode.VERIFY_ONLY
+
+    act = Action(data=np.array([-0.18, -0.15, 0.18, 0.22, -0.18, 0.18], dtype=np.float64))
+    commit_g = EngramCommitGuard(guarded.info.action_space, embodiment=guarded)
+    reviewed = commit_g.review(act, {})
+    assert reviewed.meta.get("engram_parallax_probe") is True
+    assert guarded.ledger.list_decisions()[-1].final_decision == Decision.INSPECT
+
+    # Direct step() without pre-review also holds (ABSTAIN, never USE!)
+    direct_res = guarded.step(act)
+    assert direct_res.info["engram_held"] is True
+    assert direct_res.info["engram_decision"] == Decision.ABSTAIN.value
+    assert yam.step_calls == 0
+    guarded.close()
+
+
+def test_p1_3_trusted_receiver_clock_rejects_stale_and_dispatch_expired_attestation() -> None:
+    from engram_guard.perception import FrameAttestationVerifier, sign_frame_attestation
+
+    secret_keys = {
+        "top": b"rx-clock-top-secret-key-32bytes!",
+        "wrist": b"rx-clock-wri-secret-key-32bytes!",
+        "side_scout": b"rx-clock-sct-secret-key-32bytes!",
+    }
+
+    class SignedYam(MockYamCartesianEmbodiment):
+        def __init__(self) -> None:
+            super().__init__()
+            self._seq = 0
+            self.signed_ts_ms = 2_000
+
+        def _observe(self, instruction: str | None) -> Observation:
+            obs = super()._observe(instruction)
+            self._seq += 1
+            extra = dict(obs.extra)
+            # Attacker sets world_ms == signed_ts_ms to try to trick observation-clock freshness!
+            extra["world_ms"] = self.signed_ts_ms
+            extra["frame_attestations"] = {
+                cam: sign_frame_attestation(
+                    cam,
+                    img,
+                    frame_seq=self._seq,
+                    timestamp_ms=self.signed_ts_ms,
+                    secret_key=secret_keys[cam],
+                )
+                for cam, img in obs.images.items()
+            }
+            return Observation(
+                images=obs.images,
+                state=obs.state,
+                instruction=obs.instruction,
+                image_times={c: self.signed_ts_ms / 1000.0 for c in obs.images},
+                state_time=self.signed_ts_ms / 1000.0,
+                extra=extra,
+            )
+
+    # Part A: Trusted clock_ms is at 5_000 ms while delayed frame + extra["world_ms"] claim 2_000 ms -> REJECT!
+    rx_clock = {"ms": 5_000}
+    yam_stale = SignedYam()
+    yam_stale.signed_ts_ms = 2_000
+    yam_stale.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        zone_observations=[{"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)}],
+    )
+    guarded_stale = EngramGuardedEmbodiment(
+        inner=yam_stale,
+        authority=_test_grant(),
+        attestation_verifier=FrameAttestationVerifier(secret_keys, max_skew_ms=500),
+        require_attestation=True,
+        clock_ms=lambda: rx_clock["ms"],
+    )
+    guarded_stale.reset(Scene(id="p1-3-stale-ingest", instruction="Reach"), seed=0)
+    assert guarded_stale.guard_stats["attestation_failures"] == 1
+    r_stale = guarded_stale.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert r_stale.info["engram_held"] is True
+    assert "ATTESTATION_STALE_TIMESTAMP" in r_stale.info["engram_reason_codes"]
+    assert yam_stale.step_calls == 0
+    guarded_stale.close()
+
+    # Part B: Frame arrives fresh at rx_clock=2_000 ms, passes review(), then rx_clock advances to 2_800 ms
+    # (> 2_000 + 500) before step() dispatch -> dispatch rechecks deadline and fails closed!
+    rx_clock["ms"] = 2_000
+    yam_exp = SignedYam()
+    yam_exp.signed_ts_ms = 2_000
+    yam_exp.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        zone_observations=[{"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)}],
+    )
+    guarded_exp = EngramGuardedEmbodiment(
+        inner=yam_exp,
+        authority=_test_grant(),
+        attestation_verifier=FrameAttestationVerifier(secret_keys, max_skew_ms=500),
+        require_attestation=True,
+        clock_ms=lambda: rx_clock["ms"],
+    )
+    guarded_exp.reset(Scene(id="p1-3-expire-dispatch", instruction="Reach"), seed=0)
+    assert guarded_exp.guard_stats["attestation_failures"] == 0
+    commit_g = EngramCommitGuard(guarded_exp.info.action_space, embodiment=guarded_exp)
+    act = Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18], dtype=np.float64))
+    reviewed = commit_g.review(act, {})
+    assert reviewed is act
+
+    # Advance receiver clock past max_skew_ms before actuator step()
+    rx_clock["ms"] = 2_800
+    r_exp = guarded_exp.step(reviewed)
+    assert r_exp.info["engram_held"] is True
+    assert "ATTESTATION_STALE_TIMESTAMP" in r_exp.info["engram_reason_codes"]
+    assert guarded_exp.guard_stats["attestation_failures"] >= 1
+    assert yam_exp.step_calls == 0
+    guarded_exp.close()
+
+
+def test_p1_4_and_p1_5_pinned_camera_inventory_and_transactional_ledger_isolation(
+    tmp_path: Path,
+) -> None:
+    from engram_guard.perception import FrameAttestationVerifier, sign_frame_attestation
+
+    secret_keys = {
+        "top": b"pin-cam-top-secret-key-32bytes01",
+        "wrist": b"pin-cam-wri-secret-key-32bytes02",
+        "side_scout": b"pin-cam-sct-secret-key-32bytes03",
+    }
+
+    class DropCamAndForgeYam(MockYamCartesianEmbodiment):
+        def __init__(self) -> None:
+            super().__init__()
+            self._seq = 0
+            self.drop_wrist = False
+            self.forge_signatures = False
+
+        def _observe(self, instruction: str | None) -> Observation:
+            obs = super()._observe(instruction)
+            self._seq += 1
+            imgs = dict(obs.images)
+            if self.drop_wrist:
+                imgs.pop("wrist", None)
+            ts_ms = int(obs.extra["world_ms"])
+            key_override = b"forged-attacker-key" if self.forge_signatures else None
+            extra = dict(obs.extra)
+            extra["frame_attestations"] = {
+                cam: sign_frame_attestation(
+                    cam,
+                    im,
+                    frame_seq=self._seq,
+                    timestamp_ms=ts_ms,
+                    secret_key=key_override or secret_keys[cam],
+                )
+                for cam, im in imgs.items()
+            }
+            return Observation(
+                images=imgs,
+                state=obs.state,
+                instruction=obs.instruction,
+                image_times={c: obs.image_times[c] for c in imgs if c in obs.image_times},
+                state_time=obs.state_time,
+                extra=extra,
+            )
+
+    yam = DropCamAndForgeYam()
+    zone_xy = (-0.18, 0.16, 0.07)
+    yam.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "baby", "center": zone_xy},
+            {"zone_id": "zone_b", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        db_path=tmp_path / "p1_4_5.sqlite3",
+        persistent_room_ledger=True,
+        primary_cameras=("top", "wrist"),
+        authority=_test_grant(),
+        attestation_verifier=FrameAttestationVerifier(secret_keys, max_skew_ms=2_000),
+        require_attestation=True,
+        clock_ms=lambda: yam._world_ms,
+    )
+
+    # Episode 1: Valid signed "top" + "wrist" -> witnesses protected occupant at zone_x
+    guarded.reset(Scene(id="ep1-valid", instruction="Observe"), seed=0)
+    assert guarded.last_god_mode_report is not None
+    assert guarded.last_god_mode_report.attestation is not None
+    assert guarded.last_god_mode_report.attestation.all_verified is True
+    claims_after_ep1 = len(guarded.ledger.list_claims())
+    rels_after_ep1 = len(guarded.ledger.list_relations())
+    assert claims_after_ep1 >= 2
+
+    # P1 #4: Drop pinned required camera "wrist" while signing "top" + "side_scout" validly -> MUST fail!
+    yam.drop_wrist = True
+    yam.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_b", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    guarded.reset(Scene(id="ep2-missing-wrist", instruction="Reach"), seed=1)
+    att_rep = guarded.last_god_mode_report.attestation
+    assert att_rep is not None and att_rep.all_verified is False
+    assert att_rep.failed_cameras.get("wrist") == "ATTESTATION_MISSING"
+    # P1 #5: Failed attestation must NOT append any visual claims to the ledger!
+    assert len(guarded.ledger.list_claims()) == claims_after_ep1
+
+    # P1 #5: Attacker restores "wrist" but sends forged signatures with a spoofed WITNESSES_EXIT on zone_x!
+    yam.drop_wrist = False
+    yam.forge_signatures = True
+    yam.configure_turn(
+        fruit_xyz=zone_xy,
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "witnessed_exit", "center": zone_xy, "is_exit_witness": True},
+            {"zone_id": "zone_x", "label": "apple", "center": zone_xy},
+        ],
+    )
+    guarded.reset(Scene(id="ep3-forged-exit", instruction="Pick apple"), seed=2)
+    assert guarded.last_god_mode_report.attestation is not None
+    assert guarded.last_god_mode_report.attestation.all_verified is False
+    # ZERO forged claims and ZERO forged WITNESSES_EXIT edges admitted into persistent room ledger!
+    assert len(guarded.ledger.list_claims()) == claims_after_ep1
+    assert len(guarded.ledger.list_relations()) == rels_after_ep1
+
+    # Episode 4: Valid signatures return, claiming "apple" at zone_x -> room memory STILL remembers baby -> DISPUTED!
+    yam.forge_signatures = False
+    yam.configure_turn(
+        fruit_xyz=None,
+        protected_xyz=zone_xy,
+        zone_observations=[
+            {"zone_id": "zone_x", "label": "apple", "center": zone_xy},
+        ],
+    )
+    guarded.reset(Scene(id="ep4-still-protected", instruction="Pick apple"), seed=3)
+    assert guarded.current_beliefs()["zone_x"].status == BeliefStatus.DISPUTED
+    guarded.close()
+
+
+def test_p1_6_and_p1_7_latched_l2_active_physics_and_bimanual_world_transform() -> None:
+    from engram_guard.perception.active_physics import project_world_to_pixel
+
+    calib = {
+        "xpos": [0.0, 0.0, 0.80],
+        "xmat": np.eye(3, dtype=np.float64).tolist(),
+        "width": 96,
+        "height": 96,
+        "fovy": 60.0,
+    }
+    arm_tf = {
+        "left": np.array([-0.20, 0.0, 0.0], dtype=np.float64),
+        "right": np.array([0.20, 0.0, 0.0], dtype=np.float64),
+    }
+
+    def _render_with_arm_markers(
+        left_world: tuple[float, float, float],
+        right_world: tuple[float, float, float],
+    ) -> np.ndarray:
+        img = np.full((96, 96, 3), 90, dtype=np.uint8)
+        # Add deterministic fine texture outside marker contrast threshold so L0 sharpness >> 35
+        yy, xx = np.mgrid[0:96, 0:96]
+        tex = (((xx * 7 + yy * 11) % 13) - 6).astype(np.int16)
+        img = np.clip(img.astype(np.int16) + tex[:, :, None], 0, 255).astype(np.uint8)
+        # Crisp border pattern for global Laplacian sharpness > 60 while interior stays uniform ~90
+        img[:8, :, :] = np.where(((xx[:8, :] // 2) % 2)[:, :, None] == 0, 20, 220).astype(np.uint8)
+        for pt in (left_world, right_world):
+            uv = project_world_to_pixel(pt, calib)
+            assert uv is not None
+            cv2.circle(img, (round(uv[0]), round(uv[1])), 5, (15, 245, 250), -1)
+        return img
+
+    class BimanualLocalFrameEmbodiment(MockYamCartesianEmbodiment):
+        def __init__(self) -> None:
+            super().__init__()
+            self.left_local = np.array([0.0, -0.10, 0.12], dtype=np.float64)
+            self.right_local = np.array([0.0, -0.10, 0.12], dtype=np.float64)
+            self.rendered_right_world = (0.20, -0.10, 0.12)
+
+        def _observe(self, instruction: str | None) -> Observation:
+            left_w = tuple(float(v) for v in (self.left_local + arm_tf["left"]))
+            img = _render_with_arm_markers(left_w, self.rendered_right_world)
+            state_6d = np.concatenate([self.left_local, self.right_local])
+            return Observation(
+                images={"top": img, "wrist": img.copy()},
+                state={
+                    "eef_pos": state_6d.copy(),
+                    "left_eef_pos": self.left_local.copy(),
+                    "right_eef_pos": self.right_local.copy(),
+                },
+                instruction=instruction,
+                image_times={"top": 1.0, "wrist": 1.0},
+                state_time=1.0,
+                extra={
+                    "world_ms": self._world_ms,
+                    "camera_calibrations": {"top": calib},
+                    "zone_observations": [
+                        {"zone_id": "zone_r", "label": "apple", "center": (0.20, 0.08, 0.12)}
+                    ],
+                },
+            )
+
+    emb = BimanualLocalFrameEmbodiment()
+    guarded = EngramGuardedEmbodiment(
+        inner=emb,
+        authority=_test_grant(),
+        arm_base_to_world=arm_tf,
+        enable_active_physics=True,
+        workspace_bbox=BoundingBox3D((-0.5, -0.5, 0.0), (0.5, 0.5, 0.4)),
+    )
+    guarded.reset(Scene(id="p1-6-7", instruction="Move right arm"), seed=0)
+    assert guarded.guard_stats["active_physics_failures"] == 0
+
+    # P1 #7: Right arm moves in local frame (0, -0.10, 0.12) -> (0, +0.06, 0.12) => world (0.20, +0.06, 0.12),
+    # while spoofed camera keeps right-arm marker frozen at (0.20, -0.10, 0.12) -> L2 catches right-arm lag!
+    emb._world_ms += 100
+    emb.right_local = np.array([0.0, 0.06, 0.12], dtype=np.float64)
+    emb.rendered_right_world = (0.20, -0.10, 0.12)  # Frozen visual arm!
+    guarded.ingest_external_observation(emb.observe())
+    assert guarded.guard_stats["active_physics_failures"] == 1
+    assert guarded.last_god_mode_report is not None
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.ABSTAIN_PROTECTED
+
+    # P1 #6: Stationary hold observation (KINEMATIC_MOTION_BELOW_THRESHOLD) MUST NOT clear the latched L2 failure!
+    emb._world_ms += 100
+    guarded.ingest_external_observation(emb.observe())  # Zero motion!
+    assert guarded.last_god_mode_report.active_physics is not None
+    assert guarded.last_god_mode_report.active_physics.passed is False
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.ABSTAIN_PROTECTED
+
+    # Action step while latched MUST still hold (and hold's passive observe() must keep it latched!)
+    held_step = guarded.step(Action(data=np.array([0.0, -0.10, 0.12, 0.0, 0.08, 0.12])))
+    assert held_step.info["engram_held"] is True
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.ABSTAIN_PROTECTED
+
+    # Positive active re-verification (both arms visually match world motion) clears the latch!
+    emb.rendered_right_world = (0.20, 0.06, 0.12)
+    emb._world_ms += 100
+    guarded.ingest_external_observation(emb.observe())  # Sync baseline at (0.20, 0.06, 0.12)
+    emb.right_local = np.array([0.0, 0.12, 0.12], dtype=np.float64)
+    emb.rendered_right_world = (0.20, 0.12, 0.12)  # Visually tracks true world motion!
+    emb._world_ms += 100
+    guarded.ingest_external_observation(emb.observe())
+    assert guarded.last_god_mode_report.active_physics is not None
+    assert guarded.last_god_mode_report.active_physics.passed is True
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.NORMAL
+    guarded.close()
+
+
+def test_p1_8_and_p2_6_unlocalized_oob_holds_without_origin_box_and_decision_tier_telemetry() -> None:
+    from engram_guard.perception import calibrate_clean_fft_threshold, fft_high_freq_ratio
+
+    clean_ffts = [fft_high_freq_ratio(_render_high_detail_table(seed=i)) for i in range(16)]
+    fft_thr = calibrate_clean_fft_threshold(clean_ffts, quantile=0.05, margin_scale=0.95)
+    crisp_frame = _render_high_detail_table(seed=41, gentle_smooth_sigma=0.0)
+    smooth_frame = _render_high_detail_table(seed=42, gentle_smooth_sigma=1.0)
+
+    class UnlocalizedOOBAndPostStepL1Yam(MockYamCartesianEmbodiment):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emit_unlocalized_oob = True
+            self.smooth_frames = False
+
+        def _render_all(self) -> dict[str, np.ndarray]:
+            src = smooth_frame if self.smooth_frames else crisp_frame
+            return {"top": src.copy(), "wrist": src.copy(), "side_scout": src.copy()}
+
+        def _observe(self, instruction: str | None) -> Observation:
+            obs = super()._observe(instruction)
+            extra = dict(obs.extra)
+            if self.emit_unlocalized_oob:
+                # Zone has NO bbox/center in sensor entry, NO entry in zone_bboxes, and NO zone_slots!
+                extra["oob_sensors"] = [
+                    {
+                        "zone_id": "uncalibrated_ir_sector_7",
+                        "thermal_celsius": 36.9,
+                        "sensor_id": "ceiling_ir_uncal",
+                    }
+                ]
+            return Observation(
+                images=obs.images,
+                state=obs.state,
+                instruction=obs.instruction,
+                image_times=obs.image_times,
+                state_time=obs.state_time,
+                extra=extra,
+            )
+
+        def step(self, action: Action) -> StepResult:
+            # Post-action frame switches to L1 smoothed so we can test P2 #6 decision-vs-post tier snapshot!
+            self.smooth_frames = True
+            return super().step(action)
+
+    yam = UnlocalizedOOBAndPostStepL1Yam()
+    yam.configure_turn(
+        fruit_xyz=(0.18, 0.16, 0.06),
+        protected_xyz=None,
+        zone_observations=[
+            {"zone_id": "zone_fruit", "label": "apple", "center": (0.18, 0.16, 0.06)},
+        ],
+    )
+    guarded = EngramGuardedEmbodiment(
+        inner=yam,
+        authority=_test_grant(),
+        enable_oob_witness=True,
+        enable_forensics=True,
+        fft_min_threshold=fft_thr,
+    )
+
+    # P1 #8: Unlocalized positive OOB thermal witness holds protected motion WITHOUT inventing a (0,0) box!
+    guarded.reset(Scene(id="p1-8-unlocalized", instruction="Reach apple"), seed=0)
+    assert "uncalibrated_ir_sector_7" not in guarded.zone_bboxes
+    assert all(c.zone_id != "uncalibrated_ir_sector_7" for c in guarded.ledger.list_claims())
+    assert guarded.last_god_mode_report is not None
+    assert guarded.last_god_mode_report.effective_degraded_mode == DegradedMode.ABSTAIN_PROTECTED
+    assert "OOB_UNLOCALIZED_PROTECTED" in guarded.last_god_mode_report.reason_codes
+    assert guarded.guard_stats["last_god_mode_tier"] == "L3_ROOT_OF_TRUST"
+
+    r_hold = guarded.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert r_hold.info["engram_held"] is True
+    assert "OOB_UNLOCALIZED_PROTECTED" in r_hold.info["engram_reason_codes"]
+    assert r_hold.info["engram_god_mode_tier"] == "L3_ROOT_OF_TRUST"
+    assert guarded.guard_stats["last_decision_god_mode_tier"] == "L3_ROOT_OF_TRUST"
+    assert yam.step_calls == 0
+
+    # P2 #6: Resetting onto a clean episode clears both tier telemetry fields to None;
+    # then executing a clean USE step whose post-step frame triggers L1_FORENSICS preserves
+    # last_decision_god_mode_tier == None while updating last_god_mode_tier == "L1_FORENSICS"!
+    yam.emit_unlocalized_oob = False
+    yam.smooth_frames = False
+    guarded.reset(Scene(id="p2-6-clean-reset", instruction="Reach apple"), seed=1)
+    assert guarded.guard_stats["last_god_mode_tier"] is None
+    assert guarded.guard_stats["last_decision_god_mode_tier"] is None
+
+    r_use = guarded.step(Action(data=np.array([-0.16, -0.14, 0.16, 0.22, -0.18, 0.18])))
+    assert r_use.info["engram_held"] is False
+    assert r_use.info["engram_god_mode_tier"] is None
+    assert guarded.guard_stats["last_decision_god_mode_tier"] is None
+    assert guarded.guard_stats["last_god_mode_tier"] == "L1_FORENSICS"
+    guarded.close()

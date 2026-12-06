@@ -53,6 +53,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_markdown_report": ("engram_guard.bench.runner", "render_markdown_report"),
     "run_benchmark": ("engram_guard.bench.runner", "run_benchmark"),
     "run_single_trial": ("engram_guard.bench.runner", "run_single_trial"),
+    # god_mode_bench (L0 -> L3 escalation ladder, requires optional mujoco extra)
+    "GOD_MODE_ARMS": ("engram_guard.bench.god_mode_bench", "GOD_MODE_ARMS"),
+    "GOD_MODE_SCENARIOS": ("engram_guard.bench.god_mode_bench", "GOD_MODE_SCENARIOS"),
+    "calibrate_layout_fft_thresholds": ("engram_guard.bench.god_mode_bench", "calibrate_layout_fft_thresholds"),
+    "render_god_mode_markdown_report": ("engram_guard.bench.god_mode_bench", "render_god_mode_markdown_report"),
+    "run_god_mode_benchmark": ("engram_guard.bench.god_mode_bench", "run_god_mode_benchmark"),
+    "run_god_mode_trial": ("engram_guard.bench.god_mode_bench", "run_god_mode_trial"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS)

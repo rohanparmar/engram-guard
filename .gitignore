@@ -13,4 +13,5 @@ build/
 .robospoof_cache/
 results/*
 !results/benchmark_report.md
+!results/god_mode_benchmark_report.md
 !results/robospoof_real_900_report.md

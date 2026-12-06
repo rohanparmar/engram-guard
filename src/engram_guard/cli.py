@@ -92,10 +92,25 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     if int(args.seeds) <= 0:
         raise ValueError(f"--seeds must be a positive integer >= 1, got {args.seeds}")
 
-    from engram_guard.bench.runner import render_markdown_report, run_benchmark
-
     output_path: Path | None = Path(args.output) if args.output else None
     output_dir: Path | None = output_path.parent if output_path is not None else None
+    if getattr(args, "suite", "standard") == "god-mode":
+        from engram_guard.bench.god_mode_bench import (
+            render_god_mode_markdown_report,
+            run_god_mode_benchmark,
+        )
+
+        summary = run_god_mode_benchmark(
+            seeds=args.seeds,
+            output_dir=output_dir,
+            output_path=output_path,
+            write_artifacts=output_path is not None,
+        )
+        print(render_god_mode_markdown_report(summary))
+        return 0
+
+    from engram_guard.bench.runner import render_markdown_report, run_benchmark
+
     summary = run_benchmark(
         seeds=args.seeds,
         output_dir=output_dir,
@@ -149,8 +164,9 @@ def _cmd_shadow_robospoof(args: argparse.Namespace) -> int:
                 }
                 for k, v in arch["conditions"].items()
             },
+            "forensics_l1": arch.get("forensics_l1"),
         }
-    print(json.dumps(compact, indent=2))
+    print(json.dumps(compact, indent=2, allow_nan=False))
     return 0
 
 
@@ -203,7 +219,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_bench = sub.add_parser(
         "bench",
-        help="Run the 6-arm paired MuJoCo security & benign utility benchmark.",
+        help="Run the MuJoCo red-team & benign utility benchmark (standard 6-arm or L0->L3 god-mode ladder).",
+    )
+    p_bench.add_argument(
+        "--suite",
+        choices=("standard", "god-mode"),
+        default="standard",
+        help="Benchmark suite to run: 'standard' (6-arm 11-scenario) or 'god-mode' (5-arm L0->L3 escalation ladder).",
     )
     p_bench.add_argument(
         "--seeds",
