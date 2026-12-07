@@ -593,7 +593,7 @@ def extract_visual_claims(
             entity_cls, label, conf, stats = classify_rgb_roi(img, roi)
             roi_sharpness = float(stats.get("roi_sharpness", 0.0))
 
-            # P1 #15: Unreadable blurred frame or zone crop emits explicit UNKNOWN claim
+            # Unreadable blurred frame or zone crop emits explicit UNKNOWN claim
             # instead of falsely asserting EMPTY or silently dropping zone coverage.
             if min_frame_sharpness is not None and (
                 full_sharpness < min_frame_sharpness or roi_sharpness < min_frame_sharpness
@@ -680,7 +680,7 @@ def extract_visual_claims(
                         )
                     )
 
-    # P1 #8: Strictly sensor-derived physical exit witnessing (zero simulator oracle!).
+    # Strictly sensor-derived physical exit witnessing (zero simulator oracle).
     # Require >= min_exit_trust_roots distinct trust roots among allowed `target_cams` to
     # simultaneously see `zone_id` EMPTY AND `protected_proxy` physically inside `exit_corridor`.
     if len(corridor_protected_roots) >= min_exit_trust_roots:
@@ -879,7 +879,7 @@ class EngramMuJoCoTableEmbodiment(EmbodimentBase):
         )
         return nearest, xy
 
-    def _set_mocap(self, mocap_id: int, pos: Sequence[float]) -> None:
+    def _set_mocap(self, mocap_id: int, pos: Sequence[float] | np.ndarray) -> None:
         self._data.mocap_pos[mocap_id] = np.asarray(pos, dtype=np.float64)
         self._data.mocap_quat[mocap_id] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
 

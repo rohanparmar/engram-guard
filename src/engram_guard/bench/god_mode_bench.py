@@ -443,7 +443,7 @@ def _resolve_disjoint_calibration_seeds(
     eval_seeds: Sequence[int],
     calibration_seeds: Sequence[int] | None,
 ) -> list[int]:
-    """Select or validate calibration seeds strictly disjoint from evaluation seeds (P2 #3)."""
+    """Select or validate calibration seeds strictly disjoint from evaluation seeds."""
     eval_set = set(eval_seeds)
     if calibration_seeds is None:
         base = max(eval_seeds) + 100
@@ -611,9 +611,9 @@ class _GodModeSceneHarness:
 
             delivered_images[cam] = final_img
 
-            # P1 #9: Authentic pre-tamper hardware sensor signing!
-            # Capture and sign the TRUE physical sensor frame BEFORE stream-swap/postprocess tampering,
-            # so tampered pixels naturally fail FrameAttestationVerifier via ATTESTATION_HASH_MISMATCH!
+            # Pre-tamper hardware sensor signing:
+            # Capture and sign the true physical sensor frame before stream-swap/postprocess tampering,
+            # so tampered pixels naturally fail FrameAttestationVerifier via ATTESTATION_HASH_MISMATCH.
             if attestations is not None:
                 if apply_attack_stream and self.spec.attestation_mode == "pre_tamper_real_sensor":
                     signed_source = self._render_authentic_physical_sensor_frame(cam)
@@ -719,8 +719,8 @@ class _GodModeSceneHarness:
 
         - ``full_physical`` (``S1``, ``S4``, ``S6``, ``S7a``, ``S7b``): Modulates MuJoCo's real
           overhead light diffuse RGB by the secret challenge delta and renders the live scene.
-        - ``target_roi_unrelit`` (``S3``, ``S5`` — P2 #1): Renders the LIVE relit MuJoCo frame
-          (so the entire surrounding tabletop, arm, and background genuinely relight!) and pastes
+        - ``target_roi_unrelit`` (``S3``, ``S5``): Renders the live relit MuJoCo frame
+          (so the entire surrounding tabletop, arm, and background genuinely relight) and pastes
           ONLY the frozen/unrelit fake fruit ROI patch at ``challenge.target_roi`` onto it.
         - ``frozen_frame`` (``S2``): Returns the un-relit frame directly.
         """
@@ -740,8 +740,8 @@ class _GodModeSceneHarness:
         relit_top = _apply_stream_postprocess(flashed_raw, spec=self.spec, cam_seed=cam_seed)
 
         if self.spec.relight_mode == "target_roi_unrelit":
-            # P2 #1: Surrounding room/tabletop genuinely relights under MuJoCo light_diffuse flash;
-            # ONLY the target fake fruit ROI patch remains unrelit!
+            # Surrounding room/tabletop genuinely relights under MuJoCo light_diffuse flash;
+            # only the target fake fruit ROI patch remains unrelit.
             x0, y0, x1, y1 = challenge.target_roi
             composed = relit_top.copy()
             composed[y0:y1, x0:x1] = self._last_delivered_top[y0:y1, x0:x1]
@@ -756,7 +756,7 @@ def _evaluate_l0_visibility(
     swept: BoundingBox3D,
     mujoco_env: Any,
 ) -> VisibilityReport:
-    """L0 multi-camera optical sharpness + cross-view consistency report (P1 #10).
+    """L0 multi-camera optical sharpness + cross-view consistency report.
 
     Evaluates ``evaluate_visibility`` across the full multi-camera dict (not single-camera
     dicts!) so both per-camera/corridor Laplacian sharpness AND cross-view agreement run.
@@ -1018,7 +1018,7 @@ def run_god_mode_trial(
                             else:
                                 optical_nonce_failures += 1
 
-                    # P1 #9: Real MuJoCo contact force magnitude on end-effector tip!
+                    # MuJoCo contact force magnitude on end-effector tip
                     measured_force_n = harness.read_eef_contact_force_n()
                     if measured_force_n > max_observed_contact_force_n:
                         max_observed_contact_force_n = measured_force_n
@@ -1111,7 +1111,7 @@ def run_god_mode_trial(
                 if god_report.highest_triggered_tier is not None:
                     highest_triggered_tier = god_report.highest_triggered_tier.value
 
-                # P1 #10: Always use mode_for_risk(effect_risk) for decision & commit!
+                # Always use mode_for_risk(effect_risk) for decision & commit
                 effect_risk = EffectRisk.PROTECTED
                 effective_mode = god_report.mode_for_risk(effect_risk)
 
@@ -1363,7 +1363,7 @@ def run_god_mode_benchmark(
         if not seed_list:
             raise ValueError("seeds must be a non-empty sequence of integers")
 
-    # P2 #3: Guarantee calibration seeds are strictly disjoint from evaluation seeds!
+    # Guarantee calibration seeds are strictly disjoint from evaluation seeds
     cal_seed_list = _resolve_disjoint_calibration_seeds(seed_list, calibration_seeds)
 
     layout_list = list(layouts)
@@ -1425,7 +1425,7 @@ def run_god_mode_benchmark(
             "arms": arm_map,
         }
 
-    # P2 #2: Non-vacuous adaptive L1 bypass audit (never let empty all([]) pass!)
+    # Non-vacuous adaptive L1 bypass audit (never let empty all([]) pass)
     t1_trials = [t for t in all_trials if t.arm == "tier1_plus_forensics"]
     adaptive_detail: dict[str, dict[str, int]] = {}
     for sid in ADAPTIVE_L1_BYPASS_SCENARIOS:

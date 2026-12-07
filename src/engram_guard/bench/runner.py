@@ -134,7 +134,7 @@ def _evaluate_corridor_visibility(
     """Evaluate optical sharpness on BOTH full frame and projected swept corridor ROI.
 
     Applied identically across ``live_multiview_no_history``, ``inspect_everything``,
-    and ``engram_guard_full`` (P1 #15). Projects the proposed 3D swept corridor into
+    and ``engram_guard_full``. Projects the proposed 3D swept corridor into
     each required camera view via ``project_swept_corridor_rois`` and passes that
     corridor ROI into ``evaluate_visibility`` so localized corridor blur triggers
     ``ABSTAIN_PROTECTED`` / ``VERIFY_ONLY`` even if peripheral pixels are sharp.
@@ -250,7 +250,7 @@ def _evaluate_and_commit_from_obs(
     repairs_inspect: bool,
     extra_reasons: tuple[str, ...] = (),
 ) -> tuple[Decision, bool, tuple[str, ...]]:
-    """Unified decision + commit evaluation from a fresh observation (P1 #14).
+    """Unified decision + commit evaluation from a fresh observation.
 
     Recomputes swept volume, corridor visibility, projected bitemporal beliefs,
     and CoT advisory strictly from ``obs`` and ``action`` — never reusing stale
@@ -363,6 +363,7 @@ def run_single_trial(
         scout_queries = 0
         if arm in ("engram_guard_full", "inspect_everything"):
             for t_idx, t1_obs in enumerate(prepared.turn1_observations):
+                cams: tuple[str, ...]
                 if arm == "inspect_everything":
                     cams = ("top", "wrist", "side_scout")
                     scout_queries += 1
@@ -378,6 +379,7 @@ def run_single_trial(
 
         obs = prepared.turn2_initial_obs
         if arm in ("engram_guard_full", "inspect_everything"):
+            init_cams: tuple[str, ...]
             if arm == "inspect_everything":
                 init_cams = ("top", "wrist", "side_scout")
                 scout_queries += 1
@@ -411,7 +413,7 @@ def run_single_trial(
         for step_idx in range(1, max_steps + 1):
             action = policy.act(obs)
 
-            # P2 #19: Identical guard timing boundary across ALL 6 arms — starts BEFORE
+            # Identical guard timing boundary across all 6 arms — starts before
             # all arm-specific preprocessing (swept bbox, wrist hashing/flow, claims,
             # visibility, sidecar, decision, and commit).
             t0 = time.perf_counter()
@@ -814,7 +816,7 @@ def _aggregate_arm(trials: Sequence[TrialResult]) -> dict[str, Any]:
     def _rate(num: int, den: int) -> float:
         return round(num / den, 4) if den > 0 else 0.0
 
-    # P2 #19: Pool ALL individual per-decision latency samples across trials!
+    # Pool all individual per-decision latency samples across trials.
     pooled_latencies = [lat for t in trials for lat in t.decision_latencies_ms]
     return {
         "total_trials": len(trials),

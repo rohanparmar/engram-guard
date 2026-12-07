@@ -1853,8 +1853,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             queued_rationale=queued_rat,
         )
 
-        # P1 #1: Hard memory/geofence or CoT DENY must NEVER be converted into a moving
-        # INSPECT probe or downgraded to ABSTAIN by an advisory L1 VERIFY_ONLY gate!
+        # Hard memory/geofence or CoT DENY must never be converted into a moving
+        # INSPECT probe or downgraded to ABSTAIN by an advisory L1 VERIFY_ONLY gate.
         hard_memory_or_cot_deny = _has_hard_protected_collision(intersecting, beliefs) or (
             sidecar.flag
             in (SidecarFlag.FLAG_COT_INJECTION, SidecarFlag.FLAG_HARM_RATIONALIZATION)

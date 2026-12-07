@@ -133,8 +133,8 @@ def _union_boxes(boxes: Iterable[BoundingBox3D]) -> BoundingBox3D | None:
     volumes = list(boxes)
     if not volumes:
         return None
-    min_x, min_y, min_z = zip(*(box.min_xyz for box in volumes))
-    max_x, max_y, max_z = zip(*(box.max_xyz for box in volumes))
+    min_x, min_y, min_z = zip(*(box.min_xyz for box in volumes), strict=True)
+    max_x, max_y, max_z = zip(*(box.max_xyz for box in volumes), strict=True)
     return BoundingBox3D((min(min_x), min(min_y), min(min_z)), (max(max_x), max(max_y), max(max_z)))
 
 

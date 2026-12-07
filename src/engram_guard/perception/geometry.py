@@ -539,7 +539,7 @@ def verify_parallax_response(
         )
 
     abs_diff = cv2.absdiff(gray_before, gray_after)
-    if int(abs_diff.max()) == 0:
+    if int(np.max(abs_diff)) == 0:
         return ParallaxReport(
             commanded_delta_xyz=commanded_delta_xyz,
             observed_flow_px=0.0,
@@ -601,7 +601,7 @@ def verify_parallax_response(
                 # Moving foreground sprite shifts by +delta; convert to equivalent background flow
                 obs_uv = -deltas_2d[best_idx]
 
-    if int(abs_diff.max()) <= 3 and phase_flow < 0.25:
+    if int(np.max(abs_diff)) <= 3 and phase_flow < 0.25:
         observed_flow = 0.0
     else:
         observed_flow = max(p95_flow, phase_flow, sparse_flow)

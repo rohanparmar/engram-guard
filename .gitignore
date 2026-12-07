@@ -6,6 +6,8 @@ dist/
 build/
 *.egg-info/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
