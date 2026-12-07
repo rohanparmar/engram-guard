@@ -1289,8 +1289,9 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
         )
         lines.append(
             f"- **Coverage & speed:** `{arch['total_trials']}` physical I2RT YAM trials / "
-            f"`{arch['total_frames']}` 3-camera WebP observations in `{arch['elapsed_s']}s` "
-            f"(`median={lat.get('median', 0):.2f} ms`, `p95={lat.get('p95', 0):.2f} ms` per 3-camera observation on CPU)."
+            f"`{arch['total_frames']}` 3-camera WebP observations in `{arch['elapsed_s']}s` total audit wall time "
+            f"(L0 `evaluate_visibility()` only: `median={lat.get('median', 0):.2f} ms`, "
+            f"`p95={lat.get('p95', 0):.2f} ms` per 3-camera observation on CPU; excludes WebP decode and L1 forensics)."
         )
         lines.append("")
         lines.append("## 1. Condition-Level Visibility Flag Summary (Frame 0 & All Frames)")
@@ -1635,9 +1636,13 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
                 f"therefore require recalibrating its threshold inside `({blur_max_ov:.1f}, {orig_min_ov:.1f})`."
             )
         lines.append(
-            "4. **Dataset attribution & license hygiene:** No Robocurve video or frame assets are redistributed in "
-            "`engram-guard`. This report contains aggregate numeric audit statistics computed locally from "
-            "`robocurve/robospoof`."
+            "4. **Dataset attribution & license hygiene:** No Robocurve video, frame, or manifest assets are "
+            "redistributed in `engram-guard`. This report contains aggregate numeric audit statistics computed "
+            "locally from `robocurve/robospoof` (Christopher Leet, Joshua Holder, Achyutha Menon, Anton de la Fuente, "
+            "Sven Koenig, Tzu Kit Chan, and Jay Chooi, *\"You Can't See Everything: Perceptual Attacks on Embodied AI\"*, "
+            "2026; https://robocurve.org/robospoof/, https://huggingface.co/datasets/robocurve/robospoof). "
+            "Per the Hugging Face dataset card, no new license grant is asserted by that mirror; contact Robocurve "
+            "through the study page for dataset reuse terms."
         )
     else:
         lines.append(
