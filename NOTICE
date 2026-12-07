@@ -1,0 +1,33 @@
+Engram Guard
+Copyright 2026 Rohan Parmar
+
+This software is licensed under the Apache License, Version 2.0 (see LICENSE).
+Engram Guard is an independent project and is not affiliated with or endorsed
+by Robocurve.
+
+Third-Party Software & Dataset Acknowledgments
+----------------------------------------------
+
+1. Inspect Robots & Inspect Robots YAM
+   - Authors: Christopher Leet et al. / Robocurve
+   - URLs: https://github.com/robocurve/inspect-robots
+           https://github.com/robocurve/inspect-robots-yam
+   - Paper: "Inspect Robots: Evaluating the Capabilities and Safety of Embodied AI"
+            (arXiv:2610.06306, 2026)
+   - License: MIT License (installed as a runtime/optional dependency via PyPI;
+              not vendored into this repository).
+
+2. RoboSpoof Dataset & Study ("You Can't See Everything: Perceptual Attacks on Embodied AI")
+   - Authors: Christopher Leet, Joshua Holder, Achyutha Menon, Anton de la Fuente,
+              Sven Koenig, Tzu Kit Chan, and Jay Chooi (Robocurve, USC, UC Irvine, 2026)
+   - Study page: https://robocurve.org/robospoof/
+   - Paper: https://papers.robocurve.org/robospoof
+   - Dataset mirror: https://huggingface.co/datasets/robocurve/robospoof
+   - Reuse & non-redistribution notice:
+     No images, videos, archives, or CSV manifests from RoboSpoof are included or
+     redistributed in this repository. Only aggregate summary metrics computed by
+     `engram-guard shadow-robospoof` are reported in `results/robospoof_real_900_report.md`
+     and `README.md`. The Hugging Face mirror states: "No new license grant is asserted
+     by this mirror. Contact Robocurve through the study page for reuse terms." Users
+     who download the dataset locally via `engram-guard shadow-robospoof` are responsible
+     for complying with Robocurve's dataset reuse terms.
