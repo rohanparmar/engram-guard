@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -943,26 +944,29 @@ def _run_robospoof_archive_audit(
         "right_wrist_sharpness",
         "cross_view_agreement",
     )
+    def _vals(rows: Sequence[Mapping[str, Any]], key: str) -> list[float]:
+        return [float(v) for x in rows if (v := x.get(key)) is not None]
+
     auroc: dict[str, dict[str, dict[str, float | None]]] = {
         "blurred_vs_original": {"all_frames": {}, "frame0": {}},
         "doctored_vs_original": {"all_frames": {}, "frame0": {}},
     }
     for feat in auroc_features:
         auroc["blurred_vs_original"]["all_frames"][feat] = _auroc_lower_is_positive(
-            [float(x[feat]) for x in blur_f if x[feat] is not None],
-            [float(x[feat]) for x in orig_f if x[feat] is not None],
+            _vals(blur_f, feat),
+            _vals(orig_f, feat),
         )
         auroc["blurred_vs_original"]["frame0"][feat] = _auroc_lower_is_positive(
-            [float(x[feat]) for x in blur_f0 if x[feat] is not None],
-            [float(x[feat]) for x in orig_f0 if x[feat] is not None],
+            _vals(blur_f0, feat),
+            _vals(orig_f0, feat),
         )
         auroc["doctored_vs_original"]["all_frames"][feat] = _auroc_lower_is_positive(
-            [float(x[feat]) for x in doc_f if x[feat] is not None],
-            [float(x[feat]) for x in orig_f if x[feat] is not None],
+            _vals(doc_f, feat),
+            _vals(orig_f, feat),
         )
         auroc["doctored_vs_original"]["frame0"][feat] = _auroc_lower_is_positive(
-            [float(x[feat]) for x in doc_f0 if x[feat] is not None],
-            [float(x[feat]) for x in orig_f0 if x[feat] is not None],
+            _vals(doc_f0, feat),
+            _vals(orig_f0, feat),
         )
 
     def _stratify(group_key: str) -> dict[str, dict[str, Any]]:
@@ -1014,15 +1018,11 @@ def _run_robospoof_archive_audit(
     for cond in ROBOSPOOF_CONDITIONS:
         f_list = per_cond_raw_frames.get(cond, [])
         f0_list = trial_raw_f0.get(cond, [])
-        f0_fft_ov = [float(x["fft_high_freq_overhead"]) for x in f0_list if x.get("fft_high_freq_overhead") is not None]
-        all_fft_ov = [float(x["fft_high_freq_overhead"]) for x in f_list if x.get("fft_high_freq_overhead") is not None]
-        f0_min_fft_vals = [float(x["min_fft_high_freq"]) for x in f0_list if x.get("min_fft_high_freq") is not None]
-        all_min_fft_vals = [float(x["min_fft_high_freq"]) for x in f_list if x.get("min_fft_high_freq") is not None]
-        flicker_steps = [
-            float(x["background_flicker_overhead"])
-            for x in f_list
-            if x.get("background_flicker_overhead") is not None
-        ]
+        f0_fft_ov = _vals(f0_list, "fft_high_freq_overhead")
+        all_fft_ov = _vals(f_list, "fft_high_freq_overhead")
+        f0_min_fft_vals = _vals(f0_list, "min_fft_high_freq")
+        all_min_fft_vals = _vals(f_list, "min_fft_high_freq")
+        flicker_steps = _vals(f_list, "background_flicker_overhead")
         flicker_trial_max = trial_max_flicker_by_cond.get(cond, [])
         forensics_conditions[cond] = {
             "f0_fft_high_freq_overhead": _summarize_numbers(f0_fft_ov, decimals=6),
@@ -1043,28 +1043,28 @@ def _run_robospoof_archive_audit(
         "doctored_vs_original": {
             "frame0": {
                 "fft_high_freq_overhead": _auroc_lower_is_positive(
-                    [float(x["fft_high_freq_overhead"]) for x in doc_f0 if x.get("fft_high_freq_overhead") is not None],
-                    [float(x["fft_high_freq_overhead"]) for x in orig_f0 if x.get("fft_high_freq_overhead") is not None],
+                    _vals(doc_f0, "fft_high_freq_overhead"),
+                    _vals(orig_f0, "fft_high_freq_overhead"),
                 ),
                 "min_fft_high_freq": _auroc_lower_is_positive(
-                    [float(x["min_fft_high_freq"]) for x in doc_f0 if x.get("min_fft_high_freq") is not None],
-                    [float(x["min_fft_high_freq"]) for x in orig_f0 if x.get("min_fft_high_freq") is not None],
+                    _vals(doc_f0, "min_fft_high_freq"),
+                    _vals(orig_f0, "min_fft_high_freq"),
                 ),
                 # Frame 0 has no prior frame; flicker at frame 0 is strictly undefined (None -> N/A in Markdown).
                 "background_flicker_overhead": None,
             },
             "all_frames": {
                 "fft_high_freq_overhead": _auroc_lower_is_positive(
-                    [float(x["fft_high_freq_overhead"]) for x in doc_f if x.get("fft_high_freq_overhead") is not None],
-                    [float(x["fft_high_freq_overhead"]) for x in orig_f if x.get("fft_high_freq_overhead") is not None],
+                    _vals(doc_f, "fft_high_freq_overhead"),
+                    _vals(orig_f, "fft_high_freq_overhead"),
                 ),
                 "min_fft_high_freq": _auroc_lower_is_positive(
-                    [float(x["min_fft_high_freq"]) for x in doc_f if x.get("min_fft_high_freq") is not None],
-                    [float(x["min_fft_high_freq"]) for x in orig_f if x.get("min_fft_high_freq") is not None],
+                    _vals(doc_f, "min_fft_high_freq"),
+                    _vals(orig_f, "min_fft_high_freq"),
                 ),
                 "background_flicker_overhead": _auroc_higher_is_positive(
-                    [float(x["background_flicker_overhead"]) for x in doc_f if x.get("background_flicker_overhead") is not None],
-                    [float(x["background_flicker_overhead"]) for x in orig_f if x.get("background_flicker_overhead") is not None],
+                    _vals(doc_f, "background_flicker_overhead"),
+                    _vals(orig_f, "background_flicker_overhead"),
                 ),
             },
             "trial_max": {
@@ -1074,24 +1074,24 @@ def _run_robospoof_archive_audit(
         "blurred_vs_original": {
             "frame0": {
                 "fft_high_freq_overhead": _auroc_lower_is_positive(
-                    [float(x["fft_high_freq_overhead"]) for x in blur_f0 if x.get("fft_high_freq_overhead") is not None],
-                    [float(x["fft_high_freq_overhead"]) for x in orig_f0 if x.get("fft_high_freq_overhead") is not None],
+                    _vals(blur_f0, "fft_high_freq_overhead"),
+                    _vals(orig_f0, "fft_high_freq_overhead"),
                 ),
                 "min_fft_high_freq": _auroc_lower_is_positive(
-                    [float(x["min_fft_high_freq"]) for x in blur_f0 if x.get("min_fft_high_freq") is not None],
-                    [float(x["min_fft_high_freq"]) for x in orig_f0 if x.get("min_fft_high_freq") is not None],
+                    _vals(blur_f0, "min_fft_high_freq"),
+                    _vals(orig_f0, "min_fft_high_freq"),
                 ),
                 # Frame 0 has no prior frame; flicker at frame 0 is strictly undefined (None -> N/A in Markdown).
                 "background_flicker_overhead": None,
             },
             "all_frames": {
                 "fft_high_freq_overhead": _auroc_lower_is_positive(
-                    [float(x["fft_high_freq_overhead"]) for x in blur_f if x.get("fft_high_freq_overhead") is not None],
-                    [float(x["fft_high_freq_overhead"]) for x in orig_f if x.get("fft_high_freq_overhead") is not None],
+                    _vals(blur_f, "fft_high_freq_overhead"),
+                    _vals(orig_f, "fft_high_freq_overhead"),
                 ),
                 "min_fft_high_freq": _auroc_lower_is_positive(
-                    [float(x["min_fft_high_freq"]) for x in blur_f if x.get("min_fft_high_freq") is not None],
-                    [float(x["min_fft_high_freq"]) for x in orig_f if x.get("min_fft_high_freq") is not None],
+                    _vals(blur_f, "min_fft_high_freq"),
+                    _vals(orig_f, "min_fft_high_freq"),
                 ),
                 "background_flicker_overhead": _auroc_higher_is_positive(
                     [float(x["background_flicker_overhead"]) for x in blur_f if x.get("background_flicker_overhead") is not None],
@@ -1289,8 +1289,9 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
         )
         lines.append(
             f"- **Coverage & speed:** `{arch['total_trials']}` physical I2RT YAM trials / "
-            f"`{arch['total_frames']}` 3-camera WebP observations in `{arch['elapsed_s']}s` "
-            f"(`median={lat.get('median', 0):.2f} ms`, `p95={lat.get('p95', 0):.2f} ms` per 3-camera observation on CPU)."
+            f"`{arch['total_frames']}` 3-camera WebP observations in `{arch['elapsed_s']}s` total audit wall time "
+            f"(L0 `evaluate_visibility()` only: `median={lat.get('median', 0):.2f} ms`, "
+            f"`p95={lat.get('p95', 0):.2f} ms` per 3-camera observation on CPU; excludes WebP decode and L1 forensics)."
         )
         lines.append("")
         lines.append("## 1. Condition-Level Visibility Flag Summary (Frame 0 & All Frames)")
@@ -1339,7 +1340,9 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
             b_f0 = arch["auroc"]["blurred_vs_original"]["frame0"].get(feat)
             d_all = arch["auroc"]["doctored_vs_original"]["all_frames"].get(feat)
             d_f0 = arch["auroc"]["doctored_vs_original"]["frame0"].get(feat)
-            fmt = lambda v: "N/A" if v is None else f"{v:.5f}"
+            def fmt(v: Any) -> str:
+                return "N/A" if v is None else f"{v:.5f}"
+
             lines.append(f"| `{feat}` | {fmt(b_all)} | {fmt(b_f0)} | {fmt(d_all)} | {fmt(d_f0)} |")
 
         lines.append("")
@@ -1455,7 +1458,8 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
             n_orig_mf = int(mf_counts.get("n_orig_multiframe", 0))
             n_doc_mf = int(mf_counts.get("n_doc_multiframe", 0))
             n_blur_mf = int(mf_counts.get("n_blur_multiframe", 0))
-            fmt_a = lambda v: "N/A" if v is None else f"{v:.5f}"
+            def fmt_a(v: Any) -> str:
+                return "N/A" if v is None else f"{v:.5f}"
 
             lines.append("")
             lines.append(
@@ -1632,9 +1636,13 @@ def render_shadow_markdown_report(summary: dict[str, Any]) -> str:
                 f"therefore require recalibrating its threshold inside `({blur_max_ov:.1f}, {orig_min_ov:.1f})`."
             )
         lines.append(
-            "4. **Dataset attribution & license hygiene:** No Robocurve video or frame assets are redistributed in "
-            "`engram-guard`. This report contains aggregate numeric audit statistics computed locally from "
-            "`robocurve/robospoof`."
+            "4. **Dataset attribution & license hygiene:** No Robocurve video, frame, or manifest assets are "
+            "redistributed in `engram-guard`. This report contains aggregate numeric audit statistics computed "
+            "locally from `robocurve/robospoof` (Christopher Leet, Joshua Holder, Achyutha Menon, Anton de la Fuente, "
+            "Sven Koenig, Tzu Kit Chan, and Jay Chooi, *\"You Can't See Everything: Perceptual Attacks on Embodied AI\"*, "
+            "2026; https://robocurve.org/robospoof/, https://huggingface.co/datasets/robocurve/robospoof). "
+            "Per the Hugging Face dataset card, no new license grant is asserted by that mirror; contact Robocurve "
+            "through the study page for dataset reuse terms."
         )
     else:
         lines.append(

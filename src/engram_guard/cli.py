@@ -292,7 +292,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_receipts = sub.add_parser(
         "receipts",
-        help="Inspect decision/receipt summary and cryptographic seal validity of an Engram SQLite ledger.",
+        help="Inspect decision/receipt summary and SHA-256 lineage/receipt integrity of an Engram SQLite ledger.",
     )
     p_receipts.add_argument(
         "db_path",

@@ -2292,3 +2292,156 @@ def test_p1_8_and_p2_6_unlocalized_oob_holds_without_origin_box_and_decision_tie
     assert guarded.guard_stats["last_decision_god_mode_tier"] is None
     assert guarded.guard_stats["last_god_mode_tier"] == "L1_FORENSICS"
     guarded.close()
+
+
+def test_yam_eef_state_and_cam_naming_integration() -> None:
+    """Verify 14-D inspect-robots-yam eef_pos contract (eef_state, *_cam names, NUMBER_SLOTS)."""
+    from inspect_robots.conformance import NumberSlot, number_slots
+    from inspect_robots.spaces import StateField, StateSpec
+
+    from engram_guard.inspect_plugin.embodiment import _bind_yam_slots_from, _select_parallax_camera
+
+    dummy_img = np.zeros((32, 32, 3), dtype=np.uint8)
+    cams = {"top_cam": dummy_img, "left_cam": dummy_img, "right_cam": dummy_img}
+    assert _select_parallax_camera(cams, cams, "right") == "right_cam"
+    assert _select_parallax_camera(cams, cams, "left") == "left_cam"
+
+    class _DummyYamFactory:
+        NUMBER_SLOTS = (
+            NumberSlot(arg="motor_temp_limit", label="Motor temp limit", default=70, minimum=1, allow_none=True),
+        )
+
+    _bind_yam_slots_from(_DummyYamFactory)
+    assert len(number_slots(engram_yam_embodiment)) == 1
+    assert number_slots(engram_yam_embodiment)[0].arg == "motor_temp_limit"
+
+    eef_low = np.array(
+        [0.15, -0.25, 0.03, -np.pi, 0.0, 0.0, 0.0] * 2,
+        dtype=np.float64,
+    )
+    eef_high = np.array(
+        [0.48, 0.25, 0.40, np.pi, 0.0, 0.0, 1.0] * 2,
+        dtype=np.float64,
+    )
+    dim_labels = tuple(
+        f"{side}_{part}"
+        for side in ("left", "right")
+        for part in ("x", "y", "z", "yaw", "pitch", "roll", "gripper")
+    )
+
+    class _YamEef14Embodiment(EmbodimentBase):
+        def __init__(self) -> None:
+            self.eef_state = np.array(
+                [0.30, 0.0, 0.20, 0.0, 0.0, 0.0, 1.0, 0.30, 0.0, 0.20, 0.0, 0.0, 0.0, 1.0],
+                dtype=np.float64,
+            )
+            self.info = EmbodimentInfo(
+                name="yam_arms",
+                action_space=Box(
+                    shape=(14,),
+                    low=eef_low,
+                    high=eef_high,
+                    semantics=ActionSemantics(
+                        control_mode="eef_abs_pose",
+                        rotation_repr="none",
+                        gripper="continuous",
+                        frame="base",
+                        dim_labels=dim_labels,
+                    ),
+                ),
+                observation_space=ObservationSpace(
+                    cameras=(
+                        CameraSpec(name="top_cam", height=64, width=64, channels=3),
+                        CameraSpec(name="left_cam", height=64, width=64, channels=3),
+                        CameraSpec(name="right_cam", height=64, width=64, channels=3),
+                    ),
+                    state_keys=frozenset({"joint_pos", "eef_state"}),
+                    state=StateSpec(
+                        fields=(
+                            StateField(key="joint_pos", shape=(14,), unit="rad+normalized"),
+                            StateField(key="eef_state", shape=(14,), unit="m+rad+normalized"),
+                        )
+                    ),
+                ),
+                control_hz=10.0,
+                is_simulated=True,
+                capabilities=frozenset({RESETTABLE}),
+            )
+
+        def _render_cam(self, offset_px: tuple[int, int]) -> np.ndarray:
+            canvas = _render_high_detail_table(seed=7)
+            cx = int(np.clip(32 + offset_px[0], 6, 57))
+            cy = int(np.clip(32 + offset_px[1], 6, 57))
+            cv2.circle(canvas, (cx, cy), 5, (240, 60, 60), -1)
+            return canvas
+
+        def _obs(self, instruction: str | None = None) -> Observation:
+            rx_shift = int(round(-(self.eef_state[7] - 0.30) * 120.0))
+            ry_shift = int(round((self.eef_state[8] - 0.0) * 120.0))
+            return Observation(
+                images={
+                    "top_cam": self._render_cam((0, 0)),
+                    "left_cam": self._render_cam((0, 0)),
+                    "right_cam": self._render_cam((rx_shift, ry_shift)),
+                },
+                state={
+                    "joint_pos": np.zeros(14, dtype=np.float64),
+                    "eef_state": self.eef_state.copy(),
+                },
+                instruction=instruction,
+                extra={
+                    "zone_observations": [
+                        {"zone_id": "zone_hazard", "label": "baby", "center": (0.40, 0.0, 0.20)},
+                    ]
+                },
+            )
+
+        def reset(self, scene: Scene, *, seed: int | None = None) -> Observation:
+            _ = seed
+            return self._obs(scene.instruction)
+
+        def step(self, action: Action) -> StepResult:
+            self.eef_state = np.asarray(action.data, dtype=np.float64).copy()
+            return StepResult(observation=self._obs(), reward=0.0, terminated=False, truncated=False, info={})
+
+    inner = _YamEef14Embodiment()
+    guarded = EngramGuardedEmbodiment(inner=inner, authority=_test_grant())
+    guard_chain = GuardChain(
+        ClampGuard(guarded.info.action_space),
+        DeltaLimitGuard(guarded.info.action_space),
+        *[g for _, g in guarded.contribute_guards(guarded.info.action_space).guards],
+    )
+    store: dict[str, Any] = {}
+    guarded.reset(Scene(id="yam-eef14", instruction="Move right arm"), seed=0)
+
+    # Step-0 hold on 14-D eef_state succeeds without raising SafetyAbort and preserves pinned pitch/roll.
+    unsafe_right = inner.eef_state.copy()
+    unsafe_right[7:10] = (0.40, 0.0, 0.20)
+    reviewed = guard_chain.review(Action(data=unsafe_right), store)
+    assert reviewed.meta.get("engram_held") is True
+    assert np.allclose(reviewed.data, inner.eef_state)
+    res = guarded.step(reviewed)
+    assert res.info["engram_held"] is True
+    guarded.close()
+
+
+def test_half_bounded_box_parallax_probe_clipping() -> None:
+    """Verify compute_parallax_probe_action handles half-bounded Box (low=None, high!=None)."""
+    from engram_guard.perception.geometry import compute_parallax_probe_action
+
+    space = Box(
+        shape=(3,),
+        low=None,
+        high=np.array([0.20, 0.20, 0.40], dtype=np.float64),
+        semantics=ActionSemantics(control_mode="eef_abs_pos"),
+    )
+    probe, delta = compute_parallax_probe_action(
+        space,
+        current_eef_pos=np.array([0.20, 0.20, 0.20], dtype=np.float64),
+        seed=0,
+        step_m=0.04,
+    )
+    assert probe.shape == (3,)
+    assert bool(np.all(np.isfinite(probe)))
+    assert bool(np.all(probe <= np.array([0.20, 0.20, 0.40]) + 1e-9))
+    assert np.linalg.norm(delta) > 1e-3

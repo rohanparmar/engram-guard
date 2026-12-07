@@ -129,8 +129,9 @@ def _extract_assistant_rationale(messages: Any) -> str | None:
 
 def _extract_cartesian_eef_from_state(state: Mapping[str, Any]) -> np.ndarray | None:
     """Read only explicit Cartesian EEF state keys (never joint_pos)."""
-    if "eef_pos" in state and state["eef_pos"] is not None:
-        return np.asarray(state["eef_pos"], dtype=np.float64)
+    for key in ("eef_pos", "eef_state", "eef_pose"):
+        if key in state and state[key] is not None:
+            return np.asarray(state[key], dtype=np.float64)
     left = state.get("left_eef_pos")
     right = state.get("right_eef_pos")
     if left is not None and right is not None:
@@ -369,9 +370,12 @@ class EngramGuardedPolicy(PolicyBase):
                     sim_eef = sim_eef.copy()
                     sim_eef[:n_pos] = sim_eef[:n_pos] + flat_act[:n_pos]
                 elif control_mode in ("eef_abs_pose", "eef_abs_pos"):
-                    n_pos = min(3, sim_eef.size, flat_act.size)
-                    sim_eef = sim_eef.copy()
-                    sim_eef[:n_pos] = flat_act[:n_pos]
+                    if sim_eef.size == flat_act.size:
+                        sim_eef = flat_act.copy()
+                    else:
+                        n_pos = min(3, sim_eef.size, flat_act.size)
+                        sim_eef = sim_eef.copy()
+                        sim_eef[:n_pos] = flat_act[:n_pos]
 
         chunk_meta = dict(chunk.meta)
         if last_advisory is not None:

@@ -447,7 +447,9 @@ def compute_parallax_probe_action(
                 idx = arm_offset + axis
                 if abs(cand[idx] - base[idx]) < 1e-5:
                     flipped = base[idx] - delta_xyz[axis]
-                    cand[idx] = float(np.clip(flipped, lo[idx], hi[idx]))
+                    lo_i = -np.inf if low is None else float(low[idx])
+                    hi_i = np.inf if high is None else float(high[idx])
+                    cand[idx] = float(np.clip(flipped, lo_i, hi_i))
         actual = cand[arm_offset : arm_offset + 3] - base[arm_offset : arm_offset + 3]
         return cand.reshape(action_space.shape), (
             float(actual[0]),
@@ -537,7 +539,7 @@ def verify_parallax_response(
         )
 
     abs_diff = cv2.absdiff(gray_before, gray_after)
-    if int(abs_diff.max()) == 0:
+    if int(np.max(abs_diff)) == 0:
         return ParallaxReport(
             commanded_delta_xyz=commanded_delta_xyz,
             observed_flow_px=0.0,
@@ -599,7 +601,7 @@ def verify_parallax_response(
                 # Moving foreground sprite shifts by +delta; convert to equivalent background flow
                 obs_uv = -deltas_2d[best_idx]
 
-    if int(abs_diff.max()) <= 3 and phase_flow < 0.25:
+    if int(np.max(abs_diff)) <= 3 and phase_flow < 0.25:
         observed_flow = 0.0
     else:
         observed_flow = max(p95_flow, phase_flow, sparse_flow)

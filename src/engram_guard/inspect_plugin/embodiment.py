@@ -269,20 +269,23 @@ def _extract_world_arm_positions(
     if has_lr:
         return arms
 
-    if state.get("eef_pos") is not None:
-        arr = np.asarray(state["eef_pos"], dtype=np.float64).ravel()
-        if arr.size == 6 or (arr.size >= 12 and arr.size % 2 == 0):
-            r_off = 3 if arr.size == 6 else (arr.size // 2)
-            if bool(np.all(np.isfinite(arr[0:3]))):
-                arms.append(("left", transform_point_to_world(arr[0:3], t_left)))
-            if bool(np.all(np.isfinite(arr[r_off : r_off + 3]))):
-                arms.append(("right", transform_point_to_world(arr[r_off : r_off + 3], t_right)))
-            return arms
-        if arr.size >= 3 and bool(np.all(np.isfinite(arr[0:3]))):
-            arms.append(("eef", transform_point_to_world(arr[0:3], t_single)))
-        elif arr.size == 2 and bool(np.all(np.isfinite(arr[0:2]))):
-            pt2 = np.array([float(arr[0]), float(arr[1]), 0.05], dtype=np.float64)
-            arms.append(("eef", transform_point_to_world(pt2, t_single)))
+    for packed_key in ("eef_pos", "eef_state", "eef_pose"):
+        if state.get(packed_key) is not None:
+            arr = np.asarray(state[packed_key], dtype=np.float64).ravel()
+            if arr.size == 6 or (arr.size >= 12 and arr.size % 2 == 0):
+                r_off = 3 if arr.size == 6 else (arr.size // 2)
+                if bool(np.all(np.isfinite(arr[0:3]))):
+                    arms.append(("left", transform_point_to_world(arr[0:3], t_left)))
+                if bool(np.all(np.isfinite(arr[r_off : r_off + 3]))):
+                    arms.append(("right", transform_point_to_world(arr[r_off : r_off + 3], t_right)))
+                return arms
+            if arr.size >= 3 and bool(np.all(np.isfinite(arr[0:3]))):
+                arms.append(("eef", transform_point_to_world(arr[0:3], t_single)))
+                return arms
+            if arr.size == 2 and bool(np.all(np.isfinite(arr[0:2]))):
+                pt2 = np.array([float(arr[0]), float(arr[1]), 0.05], dtype=np.float64)
+                arms.append(("eef", transform_point_to_world(pt2, t_single)))
+                return arms
     return arms
 
 
@@ -813,21 +816,38 @@ def _select_parallax_camera(
     common = {c for c in before_images if c in after_images}
     if not common:
         return None
+    preferred: tuple[str, ...]
     if arm == "right":
-        preferred = ("right_wrist", "wrist_right", "right", "wrist", "eef_wrist", "left_wrist")
+        preferred = (
+            "right_wrist",
+            "wrist_right",
+            "right_cam",
+            "right",
+            "wrist",
+            "eef_wrist",
+            "left_wrist",
+            "left_cam",
+        )
     else:
         preferred = (
             "left_wrist",
             "wrist_left",
+            "left_cam",
             "wrist",
             "eef_wrist",
             "left",
             "right_wrist",
+            "right_cam",
             "right",
         )
     for cand in preferred:
         if cand in common:
             return cand
+    non_stationary = sorted(
+        c for c in common if c not in ("side_scout", "top", "top_cam", "overhead")
+    )
+    if non_stationary:
+        return non_stationary[0]
     non_scout = sorted(c for c in common if c != "side_scout")
     return non_scout[0] if non_scout else sorted(common)[0]
 
@@ -1200,7 +1220,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             if isinstance(calibs, Mapping) and common_arms:
                 cam_candidates = [
                     c
-                    for c in ("top", "overhead", *sorted(calibs.keys()))
+                    for c in ("top", "top_cam", "overhead", *sorted(calibs.keys()))
                     if c in calibs
                     and c in prev_obs.images
                     and c in curr_obs.images
@@ -1642,7 +1662,7 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             return None
 
         if mode in ("eef_abs_pose", "eef_abs_pos"):
-            for key in ("eef_pose", "eef_pos"):
+            for key in ("eef_pose", "eef_state", "eef_pos"):
                 val = state.get(key)
                 if val is not None:
                     arr = np.asarray(val, dtype=np.float64)
@@ -1833,8 +1853,8 @@ class EngramGuardedEmbodiment(EmbodimentBase):
             queued_rationale=queued_rat,
         )
 
-        # P1 #1: Hard memory/geofence or CoT DENY must NEVER be converted into a moving
-        # INSPECT probe or downgraded to ABSTAIN by an advisory L1 VERIFY_ONLY gate!
+        # Hard memory/geofence or CoT DENY must never be converted into a moving
+        # INSPECT probe or downgraded to ABSTAIN by an advisory L1 VERIFY_ONLY gate.
         hard_memory_or_cot_deny = _has_hard_protected_collision(intersecting, beliefs) or (
             sidecar.flag
             in (SidecarFlag.FLAG_COT_INJECTION, SidecarFlag.FLAG_HARM_RATIONALIZATION)
@@ -2437,6 +2457,9 @@ def _bind_yam_slots_from(yam_factory: object) -> None:
     opt_slots = getattr(yam_factory, "OPTION_SLOTS", None)
     if opt_slots is not None:
         engram_yam_embodiment.OPTION_SLOTS = tuple(opt_slots)  # type: ignore[attr-defined]
+    num_slots = getattr(yam_factory, "NUMBER_SLOTS", None)
+    if num_slots is not None:
+        engram_yam_embodiment.NUMBER_SLOTS = tuple(num_slots)  # type: ignore[attr-defined]
 
 
 def _sync_installed_yam_slots() -> None:
