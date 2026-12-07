@@ -447,7 +447,9 @@ def compute_parallax_probe_action(
                 idx = arm_offset + axis
                 if abs(cand[idx] - base[idx]) < 1e-5:
                     flipped = base[idx] - delta_xyz[axis]
-                    cand[idx] = float(np.clip(flipped, lo[idx], hi[idx]))
+                    lo_i = -np.inf if low is None else float(low[idx])
+                    hi_i = np.inf if high is None else float(high[idx])
+                    cand[idx] = float(np.clip(flipped, lo_i, hi_i))
         actual = cand[arm_offset : arm_offset + 3] - base[arm_offset : arm_offset + 3]
         return cand.reshape(action_space.shape), (
             float(actual[0]),
